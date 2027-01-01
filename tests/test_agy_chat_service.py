@@ -1,0 +1,432 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from novelvideo.chat import hermes_sdk
+from novelvideo.chat import service as chat_service
+from novelvideo.chat.runtime_port import ChatBackendEvent
+
+
+def test_agy_bin_path_resolution_and_availability(monkeypatch, tmp_path):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.delenv("AGY_BIN", raising=False)
+    monkeypatch.setattr(chat_service.shutil, "which", lambda _name: None)
+
+    assert chat_service._agy_bin_path() is None
+    assert chat_service.is_agy_backend_available() is False
+
+    # Standard local AppData fallback is returned only when present.
+    appdata_agy = fake_home / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
+    appdata_agy.parent.mkdir(parents=True)
+    appdata_agy.write_text("", encoding="utf-8")
+    assert chat_service._agy_bin_path() == appdata_agy
+    assert chat_service.is_agy_backend_available() is True
+
+    # PATH resolution takes precedence over the AppData fallback.
+    path_agy = tmp_path / "path" / "agy.exe"
+    path_agy.parent.mkdir()
+    path_agy.write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        chat_service.shutil,
+        "which",
+        lambda name: str(path_agy) if name == "agy.exe" else None,
+    )
+    assert chat_service._agy_bin_path() == path_agy
+    assert chat_service.is_agy_backend_available() is True
+
+    # Explicit AGY_BIN overrides everything and fails closed when missing.
+    missing_bin = tmp_path / "missing-agy.exe"
+    monkeypatch.setenv("AGY_BIN", str(missing_bin))
+    assert chat_service._agy_bin_path() == missing_bin
+    assert chat_service.is_agy_backend_available() is False
+
+    explicit_bin = tmp_path / "explicit-agy.exe"
+    explicit_bin.write_text("", encoding="utf-8")
+    monkeypatch.setenv("AGY_BIN", str(explicit_bin))
+    assert chat_service._agy_bin_path() == explicit_bin
+    assert chat_service.is_agy_backend_available() is True
+
+
+@pytest.mark.parametrize("setting", ["DRAMACLAW_CHAT_BACKEND", "SUPERTALE_CHAT_BACKEND"])
+def test_explicit_agy_backend_selected_and_fails_closed_when_missing(
+    monkeypatch, setting
+):
+    monkeypatch.delenv("DRAMACLAW_CHAT_BACKEND", raising=False)
+    monkeypatch.delenv("SUPERTALE_CHAT_BACKEND", raising=False)
+    monkeypatch.setenv(setting, "agy")
+    monkeypatch.setattr(chat_service, "is_agy_backend_available", lambda: True)
+    assert chat_service._chat_backend() == "agy"
+    assert chat_service.is_chat_backend_available() is True
+
+    monkeypatch.setattr(chat_service, "is_agy_backend_available", lambda: False)
+    with pytest.raises(RuntimeError, match="DRAMACLAW_CHAT_BACKEND=agy requested"):
+        chat_service._chat_backend()
+    assert chat_service.is_chat_backend_available() is False
+
+
+def test_hermes_remains_retired_and_default_remains_codex(monkeypatch):
+    monkeypatch.setenv("DRAMACLAW_CHAT_BACKEND", "hermes")
+    monkeypatch.delenv("SUPERTALE_CHAT_BACKEND", raising=False)
+    with pytest.raises(chat_service.RetiredHermesBackend):
+        chat_service._chat_backend()
+
+    monkeypatch.delenv("DRAMACLAW_CHAT_BACKEND", raising=False)
+    monkeypatch.setattr(chat_service, "is_agy_backend_available", lambda: True)
+    monkeypatch.setattr(chat_service, "is_codex_backend_available", lambda: True)
+    assert chat_service._chat_backend() == "codex"
+
+    monkeypatch.setattr(chat_service, "is_codex_backend_available", lambda: False)
+    with pytest.raises(RuntimeError, match="Codex is unavailable"):
+        chat_service._chat_backend()
+
+
+def test_build_agy_thread_wires_client_mcp_protocol_and_session(monkeypatch, tmp_path):
+    agy_bin = tmp_path / "agy.exe"
+    agy_bin.write_text("", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    codex_home = tmp_path / "codex-home"
+    token_file = tmp_path / "turn-token"
+    token_file.write_text("per-turn-secret-token", encoding="utf-8")
+
+    monkeypatch.setattr(chat_service, "_agy_bin_path", lambda: agy_bin)
+    monkeypatch.setattr(
+        chat_service,
+        "ensure_user_codex_workspace",
+        lambda *_a, **_kw: (workspace, codex_home),
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "_build_codex_env",
+        lambda *_a, **_kw: {
+            "DRAMACLAW_AGENT_TOKEN_FILE": str(token_file),
+            "DRAMACLAW_API_URL": "http://127.0.0.1:8780",
+            "DRAMACLAW_PROJECT_ID": "project-a",
+            "DRAMACLAW_CANVAS_COMMAND_BRIDGE_DIR": str(tmp_path / "bridge"),
+        },
+    )
+    bound_recovery = {}
+    monkeypatch.setattr(
+        chat_service,
+        "_bind_clarification_recovery",
+        lambda **kw: bound_recovery.update(kw),
+    )
+    expected_mcp = {"dramaclaw": {"command": "python", "args": ["-m", "mcp"], "env_vars": []}}
+    mcp_calls = []
+    monkeypatch.setattr(
+        chat_service,
+        "_dramaclaw_mcp_servers",
+        lambda tool_mode, prompt=None: (mcp_calls.append((tool_mode, prompt)), expected_mcp)[1],
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "_codex_protocol_text",
+        lambda tool_mode, workspace=None: f"PROTOCOL:{tool_mode}:{workspace}",
+    )
+
+    clients = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.calls = []
+            clients.append(self)
+
+        def thread_start(self):
+            self.calls.append(("start", None))
+            return SimpleNamespace(kind="started", client=self)
+
+        def thread_resume(self, session_id):
+            self.calls.append(("resume", session_id))
+            return SimpleNamespace(kind="resumed", session_id=session_id, client=self)
+
+    monkeypatch.setattr(chat_service, "AgyAcpClient", FakeClient)
+
+    stored_session = {"id": None}
+    monkeypatch.setattr(
+        chat_service, "_get_codex_thread_id", lambda *_a, **_kw: stored_session["id"]
+    )
+
+    thread = chat_service._build_agy_thread(
+        "alice",
+        "project-a",
+        "per-turn-secret-token",
+        control_capability="cap-secret-123",
+        agent_profile="freezone:main",
+        tool_mode="freezone_canvas",
+        canvas_id="canvas-1",
+        turn_id="turn-1",
+        project_state_dir=tmp_path / "state",
+        agent_token_file=token_file,
+        request_prompt="draw scene",
+        turn_context="TURN STATE",
+        execution_context='{"node": "n1"}',
+    )
+    assert thread.kind == "started"
+    assert clients[0].calls == [("start", None)]
+    assert clients[0].kwargs["cli_path"] == agy_bin
+    assert clients[0].kwargs["cwd"] == workspace
+    assert clients[0].kwargs["mcp_servers"] == expected_mcp
+    assert mcp_calls == [("freezone_canvas", "draw scene")]
+    assert "DRAMACLAW_AGENT_TOKEN" not in clients[0].kwargs["env"]
+    assert clients[0].kwargs["env"]["DRAMACLAW_AGENT_TOKEN_FILE"] == str(token_file)
+    ctx_prefix = clients[0].kwargs["context_prefix"]
+    assert f"PROTOCOL:freezone_canvas:{workspace}" in ctx_prefix
+    assert "TURN STATE" in ctx_prefix
+    assert '{"node": "n1"}' in ctx_prefix
+    assert "per-turn-secret-token" not in ctx_prefix
+    assert "cap-secret-123" not in ctx_prefix
+    assert "per-turn-secret-token" not in clients[0].kwargs["developer_instructions"]
+    assert bound_recovery["canvas_id"] == "canvas-1"
+
+    stored_session["id"] = "agy-sess-1"
+    resumed = chat_service._build_agy_thread(
+        "alice",
+        "project-a",
+        "per-turn-secret-token",
+        agent_profile="freezone:main",
+        tool_mode="freezone_canvas",
+        canvas_id="canvas-1",
+        project_state_dir=tmp_path / "state",
+        agent_token_file=token_file,
+        request_prompt="continue",
+    )
+    assert resumed.kind == "resumed"
+    assert resumed.session_id == "agy-sess-1"
+    assert clients[1].calls == [("resume", "agy-sess-1")]
+
+    # Exact audio action planning disables MCP servers and starts a fresh session.
+    planned = chat_service._build_agy_thread(
+        "alice",
+        "project-a",
+        "per-turn-secret-token",
+        exact_audio_action_plan=True,
+    )
+    assert planned.kind == "started"
+    assert clients[2].kwargs["mcp_servers"] == {}
+    assert clients[2].kwargs["context_prefix"] == ""
+    assert clients[2].calls == [("start", None)]
+
+
+def test_build_agy_thread_fails_closed_when_binary_missing(monkeypatch):
+    monkeypatch.setattr(chat_service, "_agy_bin_path", lambda: None)
+    with pytest.raises(RuntimeError, match="DRAMACLAW_CHAT_BACKEND=agy requested"):
+        chat_service._build_agy_thread("alice", "project-a", "tok")
+
+
+@pytest.mark.asyncio
+async def test_stream_assistant_reply_routes_agy_through_shared_projector_without_codex(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    revoked = []
+    captured = {}
+
+    class FakeAuthPort:
+        async def revoke_agent_session(self, token):
+            revoked.append(token)
+
+    async def fake_authorize(**_kwargs):
+        return None
+
+    async def fake_create_token(*_args, agent_kind, **_kwargs):
+        captured["agent_kind"] = agent_kind
+        return "agy-turn-secret-token"
+
+    class FakeAgyThread:
+        async def stream(self, prompt, **_kwargs):
+            captured["prompt"] = prompt
+            yield ChatBackendEvent(
+                type="thread_started", thread_id="agy-sess-42", turn_id="agy-turn-42"
+            )
+            yield ChatBackendEvent(
+                type="turn_started",
+                thread_id="agy-sess-42",
+                turn_id="agy-turn-42",
+                status="in_progress",
+            )
+            yield ChatBackendEvent(
+                type="item_started",
+                item={"id": "msg-1", "type": "agentMessage", "text": ""},
+                item_id="msg-1",
+                started_at_ms=100,
+                thread_id="agy-sess-42",
+                turn_id="agy-turn-42",
+            )
+            yield ChatBackendEvent(
+                type="item_delta",
+                item_id="msg-1",
+                name="text",
+                text="Hello from Agy",
+                thread_id="agy-sess-42",
+                turn_id="agy-turn-42",
+            )
+            yield ChatBackendEvent(
+                type="item_completed",
+                item={"id": "msg-1", "type": "agentMessage", "text": "Hello from Agy"},
+                item_id="msg-1",
+                text="Hello from Agy",
+                thread_id="agy-sess-42",
+                turn_id="agy-turn-42",
+            )
+            yield ChatBackendEvent(
+                type="turn_completed",
+                thread_id="agy-sess-42",
+                turn_id="agy-turn-42",
+                status="completed",
+                disposition="completed",
+                text="Hello from Agy",
+            )
+            yield ChatBackendEvent(
+                type="complete",
+                thread_id="agy-sess-42",
+                turn_id="agy-turn-42",
+                status="completed",
+                disposition="completed",
+                text="Hello from Agy",
+            )
+
+    def fake_build_agy_thread(*args, **kwargs):
+        captured["build_args"] = args
+        captured["build_kwargs"] = kwargs
+        active_turns = chat_service._load_active_codex_turns("alice")
+        assert active_turns == {}
+        return FakeAgyThread()
+
+    saved_thread_ids = []
+    monkeypatch.setattr(
+        chat_service,
+        "_set_codex_thread_id",
+        lambda _u, _p, tid, **_kw: saved_thread_ids.append(tid),
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "_build_codex_thread",
+        lambda *_a, **_kw: pytest.fail("_build_codex_thread must not be called for agy"),
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "_active_persisted_codex_turn",
+        lambda *_a, **_kw: pytest.fail(
+            "_active_persisted_codex_turn must not be called for agy"
+        ),
+    )
+    monkeypatch.setattr(chat_service, "_build_agy_thread", fake_build_agy_thread)
+    monkeypatch.setattr(chat_service, "authorize_hermes_launch", fake_authorize)
+    monkeypatch.setattr(
+        chat_service, "_create_page_agent_session_token", fake_create_token
+    )
+    monkeypatch.setattr(chat_service, "get_auth_session_port", lambda: FakeAuthPort())
+    monkeypatch.setattr(hermes_sdk, "_issue_turn_capability", lambda **_kw: "cap-1")
+    monkeypatch.setattr(
+        chat_service, "complete_pending_drain", lambda *_a: pytest.fail("codex drain called")
+    )
+
+    events = []
+    observed_active_backends = []
+
+    async def on_event(event):
+        if event.get("type") == "thread_started":
+            for entry in chat_service._load_active_codex_turns("alice").values():
+                observed_active_backends.append(entry.get("backend"))
+        events.append(event)
+
+    await chat_service.stream_assistant_reply(
+        "alice",
+        "project-a",
+        "hello",
+        on_event,
+        project_state_dir=tmp_path / "state" / "alice" / "project-a",
+        turn_id="biz-turn-42",
+        backend="agy",
+    )
+
+    assert captured["agent_kind"] == "agy"
+    assert observed_active_backends == ["agy"]
+    assert saved_thread_ids == ["agy-sess-42", "agy-sess-42"]
+    assert revoked == ["agy-turn-secret-token"]
+    assert not Path(captured["build_kwargs"]["agent_token_file"]).exists()
+    assert chat_service._load_active_codex_turns("alice") == {}
+    event_types = [e.get("type") for e in events]
+    assert "thread_started" in event_types
+    assert "turn_started" in event_types
+    assert "item" in event_types
+    assert "turn_completed" in event_types
+    assert event_types[-1] == "done"
+    assert "agy-turn-secret-token" not in str(events)
+    assert "agy-turn-secret-token" not in str(saved_thread_ids)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_chat_turn_and_active_helpers_dispatch_agy(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(
+        chat_service,
+        "_chat_backend",
+        lambda: (_ for _ in ()).throw(AssertionError("must not re-read backend")),
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "interrupt_live_codex_turn",
+        lambda *_a: pytest.fail("codex interrupt must not be called for agy"),
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "_control_codex_thread",
+        lambda *_a: pytest.fail("codex control must not be called for agy"),
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "_codex_thread_snapshot",
+        lambda *_a, **_kw: pytest.fail("codex snapshot must not be called for agy"),
+    )
+
+    interrupted = []
+    monkeypatch.setattr(
+        chat_service,
+        "interrupt_live_agy_turn",
+        lambda session_id: (interrupted.append(session_id), True)[1],
+    )
+
+    assert (
+        await chat_service.interrupt_chat_turn(
+            "alice", "project-a", "agy-sess-1", "turn-1", backend="agy"
+        )
+        is True
+    )
+    assert (
+        await chat_service.interrupt_chat_turn(
+            "alice", "project-a", "", "turn-1", backend="agy"
+        )
+        is False
+    )
+    assert interrupted == ["agy-sess-1"]
+
+    scope_key = chat_service._codex_scope_key("project-a")
+    chat_service._set_active_codex_turn(
+        "alice",
+        scope_key,
+        {
+            "backend": "agy",
+            "thread_id": "agy-sess-2",
+            "turn_id": "agy-turn-2",
+            "business_turn_id": "biz-2",
+            "lock_key": chat_service._chat_run_lock_key("project-a"),
+            "started_at": 1.0,
+        },
+    )
+
+    # Codex pre-flight and sweeper must ignore active agy turns.
+    assert await chat_service._active_persisted_codex_turn("alice", "project-a") is None
+    await chat_service.sweep_codex_turns(now=99999.0)
+
+    assert (
+        await chat_service.interrupt_active_codex_turn("alice", scope_key, "biz-2")
+        is True
+    )
+    assert await chat_service.interrupt_active_codex_turns("alice") is True
+    assert interrupted == ["agy-sess-1", "agy-sess-2", "agy-sess-2"]

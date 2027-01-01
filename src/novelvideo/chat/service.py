@@ -36,6 +36,7 @@ from novelvideo.freezone.canvas_command_bridge import (
     CANVAS_COMMAND_TIMEOUT_MARGIN_SECONDS,
     canvas_command_result_timeout_seconds,
 )
+from novelvideo.chat.agy_acp_sdk import AgyAcpClient, interrupt_live_agy_turn
 from novelvideo.chat.backend_sdk import (
     ClaudeSdkClient,
     CodexClient,
@@ -2153,6 +2154,13 @@ def _chat_backend() -> str:
             "Install `openai-codex`/Codex Python SDK support in the backend environment "
             "and ensure CODEX_BIN points to a valid codex binary."
         )
+    if preferred == "agy":
+        if is_agy_backend_available():
+            return "agy"
+        raise RuntimeError(
+            "DRAMACLAW_CHAT_BACKEND=agy requested but Antigravity CLI (agy) is unavailable. "
+            "Install agy and ensure AGY_BIN or PATH resolves to a valid agy executable."
+        )
     if preferred == "claude":
         if is_claude_backend_available():
             return "claude"
@@ -2181,6 +2189,20 @@ def _codex_bin_path() -> Path | None:
     configured = os.environ.get("CODEX_BIN", "").strip()
     if configured:
         return Path(configured).expanduser()
+    return None
+
+
+def _agy_bin_path() -> Path | None:
+    configured = os.environ.get("AGY_BIN", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    for name in ("agy", "agy.exe"):
+        resolved = shutil.which(name)
+        if resolved:
+            return Path(resolved)
+    fallback = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
+    if fallback.exists():
+        return fallback
     return None
 
 
@@ -2256,6 +2278,11 @@ def is_codex_backend_available() -> bool:
     )
 
 
+def is_agy_backend_available() -> bool:
+    agy_bin = _agy_bin_path()
+    return agy_bin is not None and agy_bin.is_file()
+
+
 def is_hermes_backend_available() -> bool:
     """Lazy import so chat_service can be loaded without hermes deps."""
     try:
@@ -2276,6 +2303,8 @@ def is_chat_backend_available() -> bool:
         return is_claude_backend_available()
     if backend == "codex":
         return is_codex_backend_available()
+    if backend == "agy":
+        return is_agy_backend_available()
     if backend == "hermes":
         return is_hermes_backend_available()
     return False
@@ -2660,6 +2689,8 @@ async def _active_persisted_codex_turn(
 ) -> ActiveChatTurn | None:
     lock_key = _chat_run_lock_key(lock_project)
     for scope_key, entry in _load_active_codex_turns(username).items():
+        if entry.get("backend") == "agy":
+            continue
         if entry.get("lock_key") != lock_key:
             continue
         active = ActiveChatTurn(entry.get("business_turn_id") or None)
@@ -2684,6 +2715,8 @@ async def sweep_codex_turns(now: float | None = None) -> None:
     for path in _state_root().glob("*/active_codex_turns.json"):
         username = path.parent.name
         for scope_key, entry in session_registry.load_active_codex_turns(path).items():
+            if entry.get("backend") == "agy":
+                continue
             try:
                 thread = await asyncio.to_thread(_codex_thread_snapshot, entry["thread_id"])
                 if not _codex_thread_is_active(thread):
@@ -3333,10 +3366,11 @@ async def finalize_codex_turn(
                 username, store_scope, entry["business_turn_id"], disposition,
                 "已取消本轮请求。" if disposition == "cancelled" else "本轮请求已中断。",
             )
-    try:
-        await asyncio.to_thread(complete_pending_drain, _codex_node_home())
-    except Exception:
-        logger.exception("failed to complete Codex runtime drain after turn finalization")
+    if entry.get("backend", "codex") == "codex":
+        try:
+            await asyncio.to_thread(complete_pending_drain, _codex_node_home())
+        except Exception:
+            logger.exception("failed to complete Codex runtime drain after turn finalization")
     return entry
 
 
@@ -4293,6 +4327,106 @@ def _build_codex_thread(
     return client.thread_resume(thread_id) if thread_id else client.thread_start()
 
 
+def _build_agy_thread(
+    username: str,
+    project: str,
+    agent_token: str,
+    *,
+    egress_context=None,
+    authorization=None,
+    control_capability: str | None = None,
+    agent_profile: str = "main",
+    tool_mode: str = "default",
+    canvas_id: str | None = None,
+    turn_id: str | None = None,
+    project_state_dir: str | Path | None = None,
+    agent_token_file: str | Path | None = None,
+    request_prompt: str | None = None,
+    exact_audio_action_plan: bool = False,
+    turn_context: str = "",
+    execution_context: str = "",
+    client_user_message_id: str | None = None,
+) -> AgentRuntimeThreadPort:
+    agy_bin = _agy_bin_path()
+    if agy_bin is None:
+        raise RuntimeError(
+            "DRAMACLAW_CHAT_BACKEND=agy requested but Antigravity CLI (agy) is unavailable."
+        )
+    workspace, _codex_home = ensure_user_codex_workspace(
+        username,
+        project,
+        agent_token,
+        agent_profile=agent_profile,
+        project_state_dir=project_state_dir,
+    )
+    env = _build_codex_env(
+        username,
+        project,
+        agent_token,
+        egress_context=egress_context,
+        authorization=authorization,
+        agent_profile=agent_profile,
+        tool_mode=tool_mode,
+        canvas_id=canvas_id,
+        turn_id=turn_id,
+        project_state_dir=project_state_dir,
+        agent_token_file=agent_token_file,
+    )
+    if (
+        tool_mode == "freezone_canvas"
+        and project
+        and canvas_id
+        and env.get("DRAMACLAW_CANVAS_COMMAND_BRIDGE_DIR")
+    ):
+        _bind_clarification_recovery(
+            project=project,
+            canvas_id=canvas_id,
+            request_prompt=request_prompt,
+            bridge_dir=env["DRAMACLAW_CANVAS_COMMAND_BRIDGE_DIR"],
+        )
+    if exact_audio_action_plan:
+        mcp_servers: dict[str, dict[str, Any]] = {}
+        developer_instructions = _CODEX_EXACT_AUDIO_ACTION_PLANNER_INSTRUCTIONS
+        context_prefix = ""
+    else:
+        mcp_servers = _dramaclaw_mcp_servers(tool_mode, prompt=request_prompt)
+        developer_instructions = _CODEX_SESSION_DEVELOPER_INSTRUCTIONS
+        execution_block = (
+            "<external_dramaclaw-execution-context>\n"
+            f"{execution_context.strip()}\n"
+            "</external_dramaclaw-execution-context>"
+            if str(execution_context or "").strip()
+            else ""
+        )
+        context_prefix = "\n\n".join(
+            piece.strip()
+            for piece in (
+                _codex_protocol_text(tool_mode, workspace=workspace),
+                turn_context,
+                execution_block,
+            )
+            if str(piece or "").strip()
+        )
+    client = AgyAcpClient(
+        cli_path=agy_bin,
+        cwd=workspace,
+        env=env,
+        mcp_servers=mcp_servers,
+        developer_instructions=developer_instructions,
+        context_prefix=context_prefix,
+    )
+    thread_id = _get_codex_thread_id(
+        username,
+        project,
+        agent_profile=agent_profile,
+        canvas_id=canvas_id,
+        project_state_dir=project_state_dir,
+    )
+    if exact_audio_action_plan:
+        return client.thread_start()
+    return client.thread_resume(thread_id) if thread_id else client.thread_start()
+
+
 async def interrupt_chat_turn(
     username: str,
     project: str,
@@ -4304,6 +4438,10 @@ async def interrupt_chat_turn(
     thread_id = str(thread_id or "").strip()
     turn_id = str(turn_id or "").strip()
     backend = str(backend or "").strip() or _chat_backend()
+    if backend == "agy":
+        if not thread_id:
+            return False
+        return await asyncio.to_thread(interrupt_live_agy_turn, thread_id)
     if backend == "claude":
         if not thread_id:
             return False
@@ -4344,12 +4482,20 @@ async def interrupt_active_codex_turns(username: str) -> bool:
         if token_file:
             await _cleanup_codex_turn_token(Path(token_file))
     turns = [
-        (entry.get("thread_id", ""), entry.get("turn_id", ""))
+        (
+            str(entry.get("backend") or "codex"),
+            str(entry.get("thread_id") or ""),
+            str(entry.get("turn_id") or ""),
+        )
         for entry in entries
     ]
-    turns = list({turn for turn in turns if turn[0] and turn[1]})
+    turns = list(
+        {turn for turn in turns if turn[1] and (turn[0] == "agy" or turn[2])}
+    )
 
-    async def interrupt_pair(thread_id: str, turn_id: str) -> bool:
+    async def interrupt_pair(entry_backend: str, thread_id: str, turn_id: str) -> bool:
+        if entry_backend == "agy":
+            return await asyncio.to_thread(interrupt_live_agy_turn, thread_id)
         local = await asyncio.to_thread(interrupt_live_codex_turn, thread_id, turn_id)
         if local:
             return True
@@ -4358,7 +4504,10 @@ async def interrupt_active_codex_turns(username: str) -> bool:
         )
 
     results = await asyncio.gather(
-        *(interrupt_pair(thread_id, turn_id) for thread_id, turn_id in turns),
+        *(
+            interrupt_pair(entry_backend, thread_id, turn_id)
+            for entry_backend, thread_id, turn_id in turns
+        ),
         return_exceptions=True,
     )
     return any(result is True for result in results)
@@ -4383,13 +4532,16 @@ async def interrupt_active_codex_turn(
         or persisted.get("business_turn_id") != normalized_business_turn
     ):
         return False
+    entry_backend = str(persisted.get("backend") or "codex")
     thread_id = str(persisted.get("thread_id") or "").strip()
     runtime_turn_id = str(persisted.get("turn_id") or "").strip()
-    if not thread_id or not runtime_turn_id:
+    if not thread_id or (entry_backend != "agy" and not runtime_turn_id):
         return False
     token_file = persisted.get("token_file")
     if token_file:
         await _cleanup_codex_turn_token(Path(token_file))
+    if entry_backend == "agy":
+        return await asyncio.to_thread(interrupt_live_agy_turn, thread_id)
     interrupted = await asyncio.to_thread(
         interrupt_live_codex_turn, thread_id, runtime_turn_id
     )
@@ -4468,7 +4620,7 @@ async def stream_assistant_reply(
         model_prompt = (
             _script_creation_model_reply_prompt(prompt, tool_mode=tool_mode) or prompt
         )
-        if backend == "codex":
+        if backend in {"codex", "agy"}:
             return await _stream_assistant_reply_codex(
                 username,
                 project,
@@ -4502,6 +4654,7 @@ async def stream_assistant_reply(
                 ),
                 project_context=project_context,
                 image_paths=image_paths,
+                backend=backend,
             )
         # NOTE: only the Codex backend is in use today. The Hermes and Claude branches
         # below are kept but not exercised or verified: they bypass the Codex chat
@@ -5732,8 +5885,17 @@ async def _stream_assistant_reply_codex(
     image_paths: Sequence[Path] = (),
     script_upload_guidance: bool = False,
     on_thread_registered: Callable[[], None] | None = None,
+    backend: str = "codex",
 ) -> None:
-    from openai_codex.errors import TransportClosedError
+    if backend == "codex":
+        from openai_codex.errors import TransportClosedError
+
+        stream_errors: tuple[type[BaseException], ...] = (
+            asyncio.CancelledError,
+            TransportClosedError,
+        )
+    else:
+        stream_errors = (asyncio.CancelledError,)
 
     from novelvideo.chat.codex_live import LiveTurnProjector
 
@@ -5792,7 +5954,8 @@ async def _stream_assistant_reply_codex(
     agent_token: str | None = None
     token_file: Path | None = None
     logger.info(
-        "codex turn start user=%s project=%s profile=%s tool_mode=%s canvas=%s turn=%s",
+        "%s turn start user=%s project=%s profile=%s tool_mode=%s canvas=%s turn=%s",
+        backend,
         username,
         project or "<home>",
         agent_profile,
@@ -5819,7 +5982,7 @@ async def _stream_assistant_reply_codex(
         agent_token = await _create_page_agent_session_token(
             username,
             project,
-            agent_kind="codex",
+            agent_kind=backend,
             ttl_seconds=CODEX_AGENT_SESSION_TTL_SECONDS,
         )
         token_root = _runtime_root() / "codex" / "turn_tokens"
@@ -5880,7 +6043,8 @@ async def _stream_assistant_reply_codex(
             }
         if tool_mode == "freezone_canvas" and exact_audio_action_target is None:
             await asyncio.to_thread(_preload_codex_workflow_draft_schemas)
-        thread = _build_codex_thread(
+        build_thread = _build_agy_thread if backend == "agy" else _build_codex_thread
+        thread = build_thread(
             username,
             project,
             agent_token,
@@ -5967,6 +6131,7 @@ async def _stream_assistant_reply_codex(
                         )
                     if codex_thread_id and codex_turn_id:
                         entry = {
+                            "backend": backend,
                             "thread_id": codex_thread_id, "turn_id": codex_turn_id,
                             "business_turn_id": business_turn_id,
                             "lock_key": _chat_run_lock_key(_chat_run_lock_project_for_turn(
@@ -6157,16 +6322,18 @@ async def _stream_assistant_reply_codex(
                         or "音频节点执行失败，前端没有返回有效回执。"  # i18n-exempt
                     ).strip()
                     audio_notice = failure
-    except (asyncio.CancelledError, TransportClosedError) as exc:
+    except stream_errors as exc:
         detached = active_turn_value is not None and (
-            isinstance(exc, asyncio.CancelledError) or bool(remote_app_server_url())
+            isinstance(exc, asyncio.CancelledError)
+            or (backend == "codex" and bool(remote_app_server_url()))
         )
         if detached:
             turn_disposition = "detached"
         raise
     finally:
         logger.info(
-            "codex turn cleanup user=%s project=%s profile=%s disposition=%s had_text=%s had_tool=%s",
+            "%s turn cleanup user=%s project=%s profile=%s disposition=%s had_text=%s had_tool=%s",
+            backend,
             username,
             project or "<home>",
             agent_profile,
