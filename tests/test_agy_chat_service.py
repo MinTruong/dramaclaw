@@ -1289,3 +1289,157 @@ for raw in sys.stdin:
         for ev in events
     )
 
+
+@pytest.mark.asyncio
+async def test_agy_persists_assistant_reply_to_chat_store_for_history_reload(
+    monkeypatch, tmp_path
+):
+    from novelvideo.api.routes import chat as chat_routes
+    from novelvideo.chat.store import ChatScope, chat_store
+    from novelvideo.project_context import ProjectContext
+
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.setenv("DRAMACLAW_CHAT_BACKEND", "agy")
+    monkeypatch.setattr(chat_service, "is_agy_backend_available", lambda: True)
+
+    class FakeAuthPort:
+        async def revoke_agent_session(self, _token):
+            return None
+
+    class FakeAgyThread:
+        async def stream(self, _prompt, **_kwargs):
+            yield ChatBackendEvent(
+                type="thread_started",
+                thread_id="agy-hist-sess",
+                turn_id="agy-hist-turn",
+            )
+            yield ChatBackendEvent(
+                type="item_started",
+                item={"id": "msg-1", "type": "agentMessage", "text": ""},
+                item_id="msg-1",
+            )
+            yield ChatBackendEvent(
+                type="item_delta",
+                item_id="msg-1",
+                name="text",
+                text="Xin chao, minh la Xia Director.",
+            )
+            yield ChatBackendEvent(
+                type="item_completed",
+                item={"id": "msg-1", "type": "agentMessage", "text": "Xin chao, minh la Xia Director."},
+            )
+            yield ChatBackendEvent(
+                type="turn_completed",
+                thread_id="agy-hist-sess",
+                turn_id="agy-hist-turn",
+                status="completed",
+                disposition="completed",
+                text="Xin chao, minh la Xia Director.",
+            )
+            yield ChatBackendEvent(
+                type="complete",
+                thread_id="agy-hist-sess",
+                turn_id="agy-hist-turn",
+                status="completed",
+                disposition="completed",
+                text="Xin chao, minh la Xia Director.",
+            )
+
+    async def fake_authorize(**_kwargs):
+        return None
+
+    async def fake_create_token(*_args, **_kwargs):
+        return "tok-hist"
+
+    monkeypatch.setattr(chat_service, "_build_agy_thread", lambda *_a, **_kw: FakeAgyThread())
+    monkeypatch.setattr(chat_service, "authorize_hermes_launch", fake_authorize)
+    monkeypatch.setattr(
+        chat_service, "_create_page_agent_session_token", fake_create_token
+    )
+    monkeypatch.setattr(chat_service, "get_auth_session_port", lambda: FakeAuthPort())
+    monkeypatch.setattr(hermes_sdk, "_issue_turn_capability", lambda **_kw: "cap-h")
+
+    async def collect(_ev):
+        return None
+
+    # 1) Freezone scope
+    fz_state = tmp_path / "state" / "alice" / "proj-a"
+    fz_out = tmp_path / "output" / "alice" / "proj-a"
+    fz_ctx = ProjectContext(
+        project_id="ulid-1",
+        project_name="proj-a",
+        owner_type="user",
+        owner_id="alice",
+        owner_username="alice",
+        requester_user_id="alice",
+        requester_username="alice",
+        requester_principals=("user:alice",),
+        effective_role="owner",
+        home_node_id="local",
+        output_dir=fz_out,
+        state_dir=fz_state,
+        runtime_dir=tmp_path / "runtime" / "alice" / "proj-a",
+        is_home_node=True,
+    )
+    fz_store_scope = ChatScope(
+        kind="freezone",
+        id="proj-a",
+        surface="freezone",
+        canvas_id="canvas-1",
+        agent_id="main",
+        state_dir=str(fz_state),
+    )
+    await chat_store.append_message_async(
+        "alice", fz_store_scope, "user", "ban la ai?", turn_id="biz-fz-1"
+    )
+    await chat_service.stream_assistant_reply(
+        "alice",
+        "ulid-1",
+        "ban la ai?",
+        collect,
+        project_dir=fz_out,
+        project_state_dir=fz_state,
+        surface="freezone",
+        surface_context={"freezone_canvas_id": "canvas-1"},
+        store_scope=fz_store_scope,
+        turn_id="biz-fz-1",
+        backend="agy",
+        project_context=fz_ctx,
+    )
+    fz_page = await chat_routes._history(
+        "alice",
+        ChatScope(kind="freezone", id="proj-a", surface="freezone", canvas_id="canvas-1", agent_id="main"),
+        project_ctx=fz_ctx,
+    )
+    assert [(m["role"], m["content"]) for m in fz_page.history] == [
+        ("user", "ban la ai?"),
+        ("assistant", "Xin chao, minh la Xia Director."),
+    ]
+
+    # 2) Project scope where stream_assistant_reply receives store_scope=None
+    proj_store_scope = ChatScope(kind="project", id="proj-a", state_dir=str(fz_state))
+    await chat_store.append_message_async(
+        "alice", proj_store_scope, "user", "tom tat truyen", turn_id="biz-proj-1"
+    )
+    await chat_service.stream_assistant_reply(
+        "alice",
+        "ulid-1",
+        "tom tat truyen",
+        collect,
+        project_dir=fz_out,
+        project_state_dir=fz_state,
+        store_scope=None,
+        turn_id="biz-proj-1",
+        backend="agy",
+        project_context=fz_ctx,
+    )
+    proj_page = await chat_routes._history(
+        "alice", ChatScope(kind="project", id="proj-a"), project_ctx=fz_ctx
+    )
+    assert [(m["role"], m["content"]) for m in proj_page.history] == [
+        ("user", "tom tat truyen"),
+        ("assistant", "Xin chao, minh la Xia Director."),
+    ]
+
+

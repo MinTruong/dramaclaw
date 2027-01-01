@@ -5846,6 +5846,22 @@ async def _write_turn_notice(username, store_scope, turn_id, kind, text) -> None
     )
 
 
+async def _write_turn_assistant_message(username, store_scope, turn_id, text) -> None:
+    """Persist completed non-Codex assistant replies so reloads keep full history."""
+    from novelvideo.chat.store import chat_store
+
+    if store_scope is None or not str(text or "").strip():
+        return
+    await chat_store.append_message_async(
+        username,
+        store_scope,
+        "assistant",
+        _redact_local_filesystem_paths(text),
+        turn_id=turn_id,
+        idempotency_key=f"assistant:{turn_id}",
+    )
+
+
 def active_codex_turn_for_scope(username: str, scope: ChatScope) -> dict[str, Any] | None:
     """Look up this conversation's entry, even when other scopes share its lock."""
     return _load_active_codex_turns(username).get(_codex_scope_key_for_scope(scope))
@@ -6456,6 +6472,30 @@ async def _stream_assistant_reply_codex(
         await _write_turn_notice(
             username, store_scope, business_turn_id, "empty_reply",
             "这轮操作没有收到虾导的有效回复，请稍后重试。",  # i18n-exempt
+        )
+    if backend == "agy" and assistant_text.strip() and exact_audio_action_target is None:
+        persist_scope = store_scope
+        if persist_scope is None:
+            from novelvideo.chat.store import ChatScope
+
+            resolved_project = str(
+                getattr(project_context, "project_name", None) or project or ""
+            ).strip()
+            persist_scope = (
+                ChatScope(
+                    kind="project",
+                    id=resolved_project,
+                    state_dir=(
+                        str(project_state_dir)
+                        if project_state_dir is not None
+                        else None
+                    ),
+                )
+                if resolved_project
+                else ChatScope(kind="home")
+            )
+        await _write_turn_assistant_message(
+            username, persist_scope, business_turn_id, assistant_text
         )
     await on_event({"type": "done", "message": None})
     return None
