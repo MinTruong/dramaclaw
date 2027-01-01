@@ -1443,3 +1443,19 @@ async def test_agy_persists_assistant_reply_to_chat_store_for_history_reload(
     ]
 
 
+@pytest.mark.asyncio
+async def test_model_gateway_config_reports_active_chat_backend(monkeypatch):
+    from novelvideo.api.routes import model_gateway
+
+    monkeypatch.setattr(model_gateway, "is_ce_effective", lambda: True)
+    monkeypatch.setattr(model_gateway, "build_model_gateway_status", lambda **_kw: {"mode": "official"})
+    monkeypatch.setattr(model_gateway, "build_provisioner_status", lambda: {})
+    monkeypatch.setattr(model_gateway, "_media_relay_status", lambda: {})
+    monkeypatch.setattr(chat_service, "get_chat_backend_name", lambda: "agy")
+    monkeypatch.setattr(chat_service, "is_chat_backend_available", lambda: True)
+
+    payload = await model_gateway.get_model_gateway_config()
+    assert payload["data"]["chatBackend"] == {"backend": "agy", "available": True}
+
+
+

@@ -514,6 +514,20 @@ def _media_relay_status() -> dict[str, Any]:
     )
 
 
+def _chat_backend_status() -> dict[str, Any]:
+    from novelvideo.chat import service as chat_service
+
+    try:
+        backend = chat_service.get_chat_backend_name()
+        available = bool(chat_service.is_chat_backend_available())
+    except RuntimeError:
+        return {
+            "backend": chat_service._configured_chat_backend(),
+            "available": False,
+        }
+    return {"backend": backend, "available": available}
+
+
 @router.get("/config")
 async def get_model_gateway_config() -> dict[str, Any]:
     if not is_ce_effective():
@@ -527,6 +541,7 @@ async def get_model_gateway_config() -> dict[str, Any]:
             ),
             "provisioner": build_provisioner_status(),
             "mediaRelay": _media_relay_status(),
+            "chatBackend": _chat_backend_status(),
         },
     }
 
