@@ -216,7 +216,7 @@ async def cancel_chat_turn(
     except Exception:
         return {"ok": True, "data": {"cancelled": False}}
     codex_target: tuple[str, str] | None = None
-    if backend_name == "codex":
+    if backend_name in {"codex", "agy"}:
         if payload is None or payload.scope is None:
             raise HTTPException(status_code=400, detail="scope is required")
         business_turn_id = str(payload.turn_id or "").strip()
@@ -241,7 +241,7 @@ async def cancel_chat_turn(
             business_turn_id,
         )
     try:
-        if backend_name == "codex":
+        if backend_name in {"codex", "agy"}:
             assert codex_target is not None
             cancelled = await chat_service.interrupt_active_codex_turn(
                 username, codex_target[0], codex_target[1]
@@ -271,7 +271,8 @@ async def clear_chat_scope(
         raise HTTPException(400, str(exc)) from exc
     if scope.kind not in {"home", "project", "freezone"}:
         raise HTTPException(400, "unsupported chat scope for clear")
-    if chat_service.get_chat_backend_name() != "codex":
+    backend = chat_service.get_chat_backend_name()
+    if backend not in {"codex", "agy"}:
         raise HTTPException(409, "清空上下文当前仅支持 Codex Agent")
 
     username = str(user["username"])
@@ -308,6 +309,7 @@ async def clear_chat_scope(
             ),
             canvas_id=execution_context.canvas_id if execution_context else None,
             project_state_dir=project_state_dir,
+            backend=backend,
         )
         storage_scope = _chat_store_scope_for_project_context(scope, project_ctx)
         if project_ctx is not None and not _is_freezone_scope(scope):
@@ -4022,6 +4024,7 @@ async def _stream_home_turn_codex(
     attachments: list[ChatAttachmentIn],
     turn_id: str,
     send_lock: asyncio.Lock | None = None,
+    backend: str = "codex",
 ) -> None:
     """Run home chat through the same backend-neutral service as projects."""
 
@@ -4065,7 +4068,7 @@ async def _stream_home_turn_codex(
                 egress_project_id=HOME_SCOPE_EGRESS_PROJECT_ID,
                 store_scope=scope,
                 turn_id=turn_id,
-                backend="codex",
+                backend=backend,
             )
         after_projects = set(list_user_projects(username))
         for project in sorted(after_projects - before_projects):
@@ -4106,7 +4109,7 @@ async def _stream_home_turn(
     send_lock: asyncio.Lock | None = None,
 ) -> None:
     backend = chat_service.get_chat_backend_name()
-    if backend == "codex":
+    if backend in {"codex", "agy"}:
         await _stream_home_turn_codex(
             websocket=websocket,
             user=user,
@@ -4116,6 +4119,7 @@ async def _stream_home_turn(
             attachments=attachments,
             turn_id=turn_id,
             send_lock=send_lock,
+            backend=backend,
         )
         return
 

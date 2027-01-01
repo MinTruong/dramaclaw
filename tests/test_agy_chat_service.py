@@ -787,3 +787,181 @@ async def test_codex_and_agy_sessions_use_isolated_keys(monkeypatch, tmp_path):
         is None
     )
     assert chat_service._load_active_codex_turns("alice") == {}
+
+
+@pytest.mark.asyncio
+async def test_home_chat_routes_agy_and_rejects_unsupported_backend(
+    monkeypatch, tmp_path
+):
+    from contextlib import asynccontextmanager
+    from novelvideo.api.routes import chat as chat_routes
+    from novelvideo.chat.codex_app_server import CodexRuntimeError
+    from novelvideo.chat.store import ChatScope
+
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    sent_frames = []
+
+    class FakeWebSocket:
+        async def send_json(self, payload):
+            sent_frames.append(payload)
+
+    @asynccontextmanager
+    async def fake_egress_scope(**_kwargs):
+        yield None
+
+    stream_calls = []
+
+    async def fake_stream_assistant_reply(
+        username,
+        project,
+        prompt,
+        on_event,
+        **kwargs,
+    ):
+        stream_calls.append((username, project, prompt, kwargs))
+        await on_event(
+            {
+                "type": "assistant.message",
+                "message": {"role": "assistant", "content": "hi from agy"},
+            }
+        )
+        await on_event({"type": "done", "message": None})
+
+    async def fake_append_message(*_args, **_kwargs):
+        return None
+
+    async def fake_requester(*_args, **_kwargs):
+        return "local"
+
+    monkeypatch.setattr(chat_service, "get_chat_backend_name", lambda: "agy")
+    monkeypatch.setattr(chat_routes, "list_user_projects", lambda _u: [])
+    monkeypatch.setattr(chat_routes.chat_store, "append_message_async", fake_append_message)
+    monkeypatch.setattr(chat_routes, "_requester_user_id_for_chat", fake_requester)
+    monkeypatch.setattr(chat_routes, "request_egress_scope", fake_egress_scope)
+    monkeypatch.setattr(
+        chat_service, "stream_assistant_reply", fake_stream_assistant_reply
+    )
+
+    scope = ChatScope(kind="home")
+    await chat_routes._stream_home_turn(
+        websocket=FakeWebSocket(),
+        user={"username": "alice"},
+        username="alice",
+        scope=scope,
+        text="hello home",
+        attachments=[],
+        turn_id="turn-home-1",
+    )
+
+    assert len(stream_calls) == 1
+    username, project, prompt, kwargs = stream_calls[0]
+    assert username == "alice"
+    assert project == ""
+    assert prompt == "hello home"
+    assert kwargs["backend"] == "agy"
+    assert kwargs["store_scope"] == scope
+    assert kwargs["turn_id"] == "turn-home-1"
+    assert any(frame.get("type") == "chat.done" for frame in sent_frames)
+
+    # Unsupported non-runtime backends must still fail closed.
+    monkeypatch.setattr(chat_service, "get_chat_backend_name", lambda: "claude")
+    with pytest.raises(CodexRuntimeError, match="Home chat requires"):
+        await chat_routes._stream_home_turn(
+            websocket=FakeWebSocket(),
+            user={"username": "alice"},
+            username="alice",
+            scope=scope,
+            text="hello home",
+            attachments=[],
+            turn_id="turn-home-2",
+        )
+
+
+@pytest.mark.asyncio
+async def test_clear_chat_scope_accepts_agy_and_rejects_unsupported_backend(
+    monkeypatch, tmp_path
+):
+    from fastapi import HTTPException
+    from unittest.mock import AsyncMock
+    from novelvideo.api.routes import chat as chat_routes
+
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    monkeypatch.setattr(chat_service, "get_chat_backend_name", lambda: "agy")
+    monkeypatch.setattr(
+        chat_service, "active_chat_turn", AsyncMock(return_value=None), raising=False
+    )
+    monkeypatch.setattr(chat_service, "_acquire_chat_run_lock", lambda *_a: "lock-1")
+    monkeypatch.setattr(chat_service, "_release_chat_run_lock", lambda *_a: None)
+
+    clear_calls = []
+    real_clear = chat_service.clear_codex_scope_thread
+
+    async def spy_clear(*args, **kwargs):
+        clear_calls.append((args, kwargs))
+        return await real_clear(*args, **kwargs)
+
+    monkeypatch.setattr(chat_service, "clear_codex_scope_thread", spy_clear)
+    monkeypatch.setattr(
+        chat_routes.chat_store, "clear_messages_async", AsyncMock(return_value=3)
+    )
+
+    # Seed an agy home session binding so real clear_codex_scope_thread clears it.
+    chat_service._set_codex_thread_id("alice", "", "agy-home-tid", backend="agy")
+    chat_service._set_codex_thread_id("alice", "", "codex-home-tid", backend="codex")
+
+    result = await chat_routes.clear_chat_scope(
+        chat_routes.ClearChatRequest(scope={"kind": "home"}),
+        user={"username": "alice"},
+    )
+
+    assert result["data"]["cleared_messages"] == 3
+    assert result["data"]["reverted_threads"] == 1
+    assert len(clear_calls) == 1
+    assert clear_calls[0][1]["backend"] == "agy"
+    assert chat_service._get_codex_thread_id("alice", "", backend="agy") is None
+    assert (
+        chat_service._get_codex_thread_id("alice", "", backend="codex")
+        == "codex-home-tid"
+    )
+
+    # Unsupported backends must still return HTTP 409.
+    monkeypatch.setattr(chat_service, "get_chat_backend_name", lambda: "claude")
+    with pytest.raises(HTTPException) as exc_info:
+        await chat_routes.clear_chat_scope(
+            chat_routes.ClearChatRequest(scope={"kind": "home"}),
+            user={"username": "alice"},
+        )
+    assert exc_info.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_cancel_chat_turn_routes_agy_without_hermes_fallback(monkeypatch):
+    from novelvideo.api.routes import chat as chat_routes
+
+    monkeypatch.setattr(chat_service, "get_chat_backend_name", lambda: "agy")
+    interrupt_calls = []
+
+    async def fake_interrupt(username, scope_key, business_turn_id):
+        interrupt_calls.append((username, scope_key, business_turn_id))
+        return True
+
+    monkeypatch.setattr(
+        chat_service, "interrupt_active_codex_turn", fake_interrupt
+    )
+
+    result = await chat_routes.cancel_chat_turn(
+        {"username": "alice"},
+        payload=chat_routes.CancelChatTurnRequest(
+            scope=chat_routes.ChatScopePayload(kind="home"),
+            turn_id="biz-agy-1",
+        ),
+    )
+
+    assert result == {"ok": True, "data": {"cancelled": True}}
+    assert interrupt_calls == [
+        ("alice", chat_service._codex_scope_key(""), "biz-agy-1")
+    ]
