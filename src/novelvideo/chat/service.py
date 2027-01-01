@@ -2656,6 +2656,8 @@ def _has_active_codex_turns() -> bool:
         for path in _state_root().glob("*/active_codex_turns.json"):
             entries = json.loads(path.read_text(encoding="utf-8"))
             for entry in entries.values():
+                if entry.get("backend") == "agy":
+                    continue
                 if _codex_thread_is_active(_codex_thread_snapshot(entry["thread_id"])):
                     return True
     except Exception:
@@ -4664,7 +4666,7 @@ async def stream_assistant_reply(
                 project_state_dir=project_state_dir,
             )
         backend = str(backend or "").strip() or _chat_backend()
-        if backend == "codex":
+        if backend in {"codex", "agy"}:
             active = await _active_persisted_codex_turn(username, lock_project)
             if active is not None:
                 raise ChatTurnBusyError(turn_id=active.turn_id)
@@ -5884,6 +5886,8 @@ async def follow_active_codex_turn(
 
     entry = active_codex_turn_for_scope(username, scope)
     if entry is None:
+        return False
+    if entry.get("backend") == "agy":
         return False
     scope_key = _codex_scope_key_for_scope(scope)
     business_turn_id = entry["business_turn_id"]

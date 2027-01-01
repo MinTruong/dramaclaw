@@ -3677,7 +3677,7 @@ async def _stop_turn_tasks(tasks) -> None:
 
 async def _follow_scope_turn(*, websocket, user, username, scope, send_lock) -> None:
     entry = chat_service.active_codex_turn_for_scope(username, scope)
-    if entry is None:
+    if entry is None or (entry.get("backend") or "codex") != "codex":
         return
     project_ctx = await _project_context_for_scope(user, scope)
     if project_ctx is not None:

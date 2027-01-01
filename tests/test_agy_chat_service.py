@@ -425,12 +425,16 @@ async def test_stream_assistant_reply_routes_agy_through_shared_projector_withou
         "_build_codex_thread",
         lambda *_a, **_kw: pytest.fail("_build_codex_thread must not be called for agy"),
     )
+    checked_persisted = []
+
+    async def fake_active_persisted(_u, _p):
+        checked_persisted.append((_u, _p))
+        return None
+
     monkeypatch.setattr(
         chat_service,
         "_active_persisted_codex_turn",
-        lambda *_a, **_kw: pytest.fail(
-            "_active_persisted_codex_turn must not be called for agy"
-        ),
+        fake_active_persisted,
     )
     monkeypatch.setattr(chat_service, "_build_agy_thread", fake_build_agy_thread)
     monkeypatch.setattr(chat_service, "authorize_hermes_launch", fake_authorize)
@@ -463,6 +467,7 @@ async def test_stream_assistant_reply_routes_agy_through_shared_projector_withou
     )
 
     assert captured["agent_kind"] == "agy"
+    assert checked_persisted == [("alice", "project-a")]
     assert observed_active_backends == ["agy"]
     assert saved_thread_ids == ["agy-sess-42", "agy-sess-42"]
     assert revoked == ["agy-turn-secret-token"]
@@ -537,8 +542,9 @@ async def test_interrupt_chat_turn_and_active_helpers_dispatch_agy(monkeypatch, 
         },
     )
 
-    # Codex pre-flight and sweeper must ignore active agy turns.
+    # Codex pre-flight, active-turn probe, and sweeper must ignore active agy turns.
     assert await chat_service._active_persisted_codex_turn("alice", "project-a") is None
+    assert chat_service._has_active_codex_turns() is False
     await chat_service.sweep_codex_turns(now=99999.0)
 
     assert (
@@ -1040,4 +1046,246 @@ async def test_agy_turn_forwards_referenced_images_without_codex_image_flag(
     assert len(forwarded) == 1
     assert forwarded[0].parent == project_dir / TURN_IMAGE_DIRNAME
     assert forwarded[0].is_file()
+
+
+@pytest.mark.asyncio
+async def test_follow_active_codex_turn_skips_agy_and_preserves_state(
+    monkeypatch, tmp_path
+):
+    from novelvideo.api.routes import chat as chat_routes
+    from novelvideo.chat.store import ChatScope
+
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    token_file = tmp_path / "agy-live.token"
+    token_file.write_text("live-secret", encoding="utf-8")
+    scope = ChatScope(kind="project", id="project-a")
+    scope_key = chat_service._codex_scope_key_for_scope(scope)
+    chat_service._set_active_codex_turn(
+        "alice",
+        scope_key,
+        {
+            "backend": "agy",
+            "thread_id": "agy-live-sess",
+            "turn_id": "agy-live-turn",
+            "business_turn_id": "biz-live-1",
+            "lock_key": chat_service._chat_run_lock_key("project-a"),
+            "started_at": 100.0,
+            "token_file": str(token_file),
+        },
+    )
+
+    monkeypatch.setattr(
+        chat_service,
+        "_codex_thread_runtime_options",
+        lambda: pytest.fail("must not probe codex app-server for agy turn"),
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "follow_codex_turn",
+        lambda **_kw: pytest.fail("must not follow codex turn for agy"),
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "finalize_codex_turn",
+        lambda *_a, **_kw: pytest.fail("must not finalize live agy turn"),
+    )
+
+    emitted = []
+
+    async def on_event(frame):
+        emitted.append(frame)
+
+    followed = await chat_service.follow_active_codex_turn("alice", scope, on_event)
+    assert followed is False
+    assert emitted == []
+    assert token_file.exists()
+    assert chat_service.active_codex_turn_for_scope("alice", scope)["turn_id"] == "agy-live-turn"
+
+    # _follow_scope_turn must also skip starting bridge watchers for non-codex entries.
+    monkeypatch.setattr(
+        chat_routes,
+        "_start_turn_watchers",
+        lambda **_kw: pytest.fail("must not start bridge watchers for agy"),
+    )
+    monkeypatch.setattr(
+        chat_routes,
+        "_project_context_for_scope",
+        lambda *_a, **_kw: pytest.fail("must not load project context for agy follow"),
+    )
+    await chat_routes._follow_scope_turn(
+        websocket=object(),
+        user={"username": "alice"},
+        username="alice",
+        scope=scope,
+        send_lock=object(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_assistant_reply_agy_rejects_active_persisted_codex_turn(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    from types import SimpleNamespace
+
+    scope_key = chat_service._codex_scope_key("project-a")
+    chat_service._set_active_codex_turn(
+        "alice",
+        scope_key,
+        {
+            "backend": "codex",
+            "thread_id": "codex-thread-1",
+            "turn_id": "codex-turn-1",
+            "business_turn_id": "biz-codex-active",
+            "lock_key": chat_service._chat_run_lock_key("project-a"),
+            "started_at": 100.0,
+        },
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "_codex_thread_snapshot",
+        lambda _tid: SimpleNamespace(status=SimpleNamespace(type="active")),
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "_build_agy_thread",
+        lambda *_a, **_kw: pytest.fail("must not spawn agy when codex turn is active"),
+    )
+
+    async def on_event(_event):
+        return None
+
+    with pytest.raises(chat_service.ChatTurnBusyError) as exc_info:
+        await chat_service.stream_assistant_reply(
+            "alice",
+            "project-a",
+            "overlap",
+            on_event,
+            project_state_dir=tmp_path / "state" / "alice" / "project-a",
+            turn_id="biz-agy-overlap",
+            backend="agy",
+        )
+    assert exc_info.value.turn_id == "biz-codex-active"
+
+
+@pytest.mark.asyncio
+async def test_agy_tool_only_freezone_write_receipt_records_outcome_without_empty_reply(
+    monkeypatch, tmp_path
+):
+    import sys
+    from novelvideo.chat.agy_acp_sdk import AgyAcpClient
+    from novelvideo.chat.store import ChatScope
+
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    script = tmp_path / "fake_agy_write_receipt.py"
+    script.write_text(
+        """
+import json, sys
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-write-sess"}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "agy-write-sess",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-write-1",
+                "title": "dramaclaw.freezone_create_node",
+                "status": "in_progress",
+                "rawInput": {"node_type": "textNode"},
+            },
+        }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "agy-write-sess",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-write-1",
+                "status": "completed",
+                "rawOutput": {
+                    "ok": True,
+                    "applied": True,
+                    "canvas_apply_status": "applied",
+                    "project_id": "project-a",
+                    "canvas_id": "canvas-1",
+                    "revision": 2,
+                },
+            },
+        }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    class FakeAuthPort:
+        async def revoke_agent_session(self, _token):
+            return None
+
+    async def fake_authorize(**_kwargs):
+        return None
+
+    async def fake_create_token(*_args, **_kwargs):
+        return "agy-write-token"
+
+    notices = []
+
+    async def fake_write_notice(username, store_scope, turn_id, kind, text):
+        notices.append((kind, text))
+
+    monkeypatch.setattr(
+        chat_service,
+        "_build_agy_thread",
+        lambda *_a, **_kw: AgyAcpClient(
+            cli_path=Path(sys.executable),
+            cli_args=(str(script),),
+            cwd=tmp_path,
+            env={},
+            mcp_servers={},
+        ).thread_start(),
+    )
+    monkeypatch.setattr(chat_service, "authorize_hermes_launch", fake_authorize)
+    monkeypatch.setattr(
+        chat_service, "_create_page_agent_session_token", fake_create_token
+    )
+    monkeypatch.setattr(chat_service, "get_auth_session_port", lambda: FakeAuthPort())
+    monkeypatch.setattr(hermes_sdk, "_issue_turn_capability", lambda **_kw: "cap-w")
+    monkeypatch.setattr(chat_service, "_write_turn_notice", fake_write_notice)
+
+    events = []
+
+    async def on_event(event):
+        events.append(event)
+
+    await chat_service.stream_assistant_reply(
+        "alice",
+        "project-a",
+        "create a text node",
+        on_event,
+        project_state_dir=tmp_path / "state" / "alice" / "project-a",
+        surface="freezone",
+        surface_context={"freezone_canvas_id": "canvas-1"},
+        store_scope=ChatScope(kind="freezone", id="project-a", canvas_id="canvas-1"),
+        turn_id="biz-write-1",
+        backend="agy",
+    )
+
+    assert not any(kind == "empty_reply" for kind, _ in notices), notices
+    assert any(ev.get("type") == "tool_started" and ev.get("call_id") == "tc-write-1" for ev in events)
+    assert any(
+        ev.get("type") == "tool_updated"
+        and ev.get("call_id") == "tc-write-1"
+        and ev.get("status") == "completed"
+        for ev in events
+    )
 

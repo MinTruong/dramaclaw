@@ -11,6 +11,8 @@ import asyncio
 import base64
 import json
 import logging
+import math
+import os
 import re
 import threading
 import time
@@ -30,9 +32,18 @@ _SUPPORTED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"}
 _INITIALIZE_TIMEOUT_SECONDS = 30.0
 _SESSION_SETUP_TIMEOUT_SECONDS = 30.0
 _CANCEL_TERMINATE_TIMEOUT_SECONDS = 5.0
+_TURN_IDLE_TIMEOUT_SECONDS = 180.0
+_TURN_MAX_TIMEOUT_SECONDS = 900.0
+_IDLE_TIMEOUT_ENV = "DRAMACLAW_AGY_IDLE_TIMEOUT_SECONDS"
+_MAX_TIMEOUT_ENV = "DRAMACLAW_AGY_MAX_TIMEOUT_SECONDS"
 _ALLOWED_MCP_SERVERS = frozenset(
     {"dramaclaw", "dramaclaw_workflows", "dramaclaw_interactive_story"}
 )
+_ALLOWED_SERVER_TOOL_PREFIXES: dict[str, tuple[str, ...]] = {
+    "dramaclaw": ("dramaclaw_", "freezone_"),
+    "dramaclaw_interactive_story": ("dramaclaw_",),
+    "dramaclaw_workflows": ("workflow_",),
+}
 _DENIED_TOOL_KINDS = frozenset(
     {"execute", "edit", "delete", "move", "fetch", "switch_mode"}
 )
@@ -74,7 +85,10 @@ def _format_acp_mcp_servers(
     """Convert DramaClaw MCP config dicts to ACP ``mcpServers`` entries.
 
     Reads only explicitly listed ``env_vars`` from ``env`` so unrelated
-    credentials are never forwarded implicitly.
+    credentials are never forwarded implicitly. ``enabled_tools`` is enforced
+    client-side in ``_is_allowed_mcp_tool`` and ``tool_timeout_sec`` is
+    intentionally omitted from the wire payload because ACP stdio server
+    entries define only ``name``, ``command``, ``args``, and ``env``.
     """
     formatted: list[dict[str, Any]] = []
     for name, cfg in mcp_servers.items():
@@ -127,7 +141,45 @@ def _split_tool_name(title: str) -> tuple[str, str]:
     return server, tool
 
 
-def _is_allowed_mcp_tool(tool_call: dict[str, Any]) -> bool:
+def _resolve_timeout_seconds(
+    explicit: float | None,
+    env_name: str,
+    default: float,
+) -> float:
+    for candidate in (explicit, os.environ.get(env_name)):
+        if candidate is None or candidate == "":
+            continue
+        try:
+            parsed = float(candidate)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(parsed) and parsed > 0:
+            return parsed
+    return float(default)
+
+
+def _enabled_tools_for_server(
+    mcp_servers: dict[str, dict[str, Any]] | None,
+    server_name: str,
+) -> frozenset[str] | None:
+    if not mcp_servers:
+        return None
+    cfg = mcp_servers.get(server_name)
+    if not isinstance(cfg, dict) or "enabled_tools" not in cfg:
+        return None
+    raw = cfg["enabled_tools"]
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(str(item).strip() for item in raw if str(item).strip())
+
+
+def _is_allowed_mcp_tool(
+    tool_call: dict[str, Any],
+    *,
+    mcp_servers: dict[str, dict[str, Any]] | None = None,
+) -> bool:
     """Allow only non-native DramaClaw MCP server tool permission requests."""
     kind = str(tool_call.get("kind") or "").strip().lower()
     if kind in _DENIED_TOOL_KINDS:
@@ -151,54 +203,79 @@ def _is_allowed_mcp_tool(tool_call: dict[str, Any]) -> bool:
         explicit_server = explicit_servers[0]
         if explicit_server not in _ALLOWED_MCP_SERVERS or not title:
             return False
-        server, tool, _sep = _split_tool_name_with_sep(title, allow_slash=True)
+        server, tool, sep = _split_tool_name_with_sep(title, allow_slash=True)
         if server:
-            return server == explicit_server and bool(_MCP_TOOL_IDENT_RE.fullmatch(tool))
-        return bool(_MCP_TOOL_IDENT_RE.fullmatch(title))
+            if server != explicit_server or not _MCP_TOOL_IDENT_RE.fullmatch(tool):
+                return False
+            if sep in {".", ":"} and "_" not in tool:
+                return False
+            matched_server, matched_tool = server, tool
+        else:
+            if (
+                not _MCP_TOOL_IDENT_RE.fullmatch(title)
+                or "_" not in title
+                or not title.startswith(_ALLOWED_SERVER_TOOL_PREFIXES[explicit_server])
+            ):
+                return False
+            matched_server, matched_tool = explicit_server, title
+    else:
+        server, tool, sep = _split_tool_name_with_sep(title, allow_slash=False)
+        if server not in _ALLOWED_MCP_SERVERS or not _MCP_TOOL_IDENT_RE.fullmatch(tool):
+            return False
+        if sep in {".", ":"} and "_" not in tool:
+            return False
+        matched_server, matched_tool = server, tool
 
-    server, tool, sep = _split_tool_name_with_sep(title, allow_slash=False)
-    if server not in _ALLOWED_MCP_SERVERS or not _MCP_TOOL_IDENT_RE.fullmatch(tool):
-        return False
-    if sep in {".", ":"} and "_" not in tool:
+    enabled = _enabled_tools_for_server(mcp_servers, matched_server)
+    if enabled is not None and matched_tool not in enabled:
         return False
     return True
 
 
-def _choose_permission_option(options: Any, *, allow: bool) -> str:
+def _choose_permission_option(options: Any, *, allow: bool) -> str | None:
     """Select an ACP permission ``optionId`` without escalating to ``allow_always``."""
     target = "allow_once" if allow else "reject_once"
-    if isinstance(options, list):
-        for opt in options:
-            if isinstance(opt, dict) and str(opt.get("kind") or "").strip() == target:
-                return str(opt.get("optionId") or target)
-        for opt in options:
-            if isinstance(opt, dict) and str(opt.get("optionId") or "").strip() == target:
-                return target
-        if allow:
-            # Deny closed when allow_once is absent rather than picking allow_always.
-            return _choose_permission_option(options, allow=False)
-        for opt in options:
-            if (
-                isinstance(opt, dict)
-                and str(opt.get("kind") or "").strip().startswith("reject")
-            ):
-                return str(opt.get("optionId") or "reject_once")
-        return "reject_once"
-    return target
+    if not isinstance(options, list):
+        return None
+    for opt in options:
+        if isinstance(opt, dict) and str(opt.get("kind") or "").strip() == target:
+            option_id = str(opt.get("optionId") or "").strip()
+            return option_id or target
+    for opt in options:
+        if isinstance(opt, dict) and str(opt.get("optionId") or "").strip() == target:
+            return target
+    if allow:
+        # Deny closed when allow_once is absent rather than picking allow_always.
+        return _choose_permission_option(options, allow=False)
+    for opt in options:
+        if (
+            isinstance(opt, dict)
+            and str(opt.get("kind") or "").strip().startswith("reject")
+        ):
+            option_id = str(opt.get("optionId") or "").strip()
+            if option_id:
+                return option_id
+    return None
 
 
-def _permission_result(params: dict[str, Any]) -> dict[str, Any]:
+def _permission_result(
+    params: dict[str, Any],
+    *,
+    mcp_servers: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     tool_call = params.get("toolCall")
     tool_dict = tool_call if isinstance(tool_call, dict) else {}
-    allow = _is_allowed_mcp_tool(tool_dict)
+    allow = _is_allowed_mcp_tool(tool_dict, mcp_servers=mcp_servers)
     option_id = _choose_permission_option(params.get("options"), allow=allow)
     logger.debug(
         "agy_acp_permission tool=%s kind=%s allow=%s option=%s",
         str(tool_dict.get("title") or ""),
         str(tool_dict.get("kind") or ""),
         allow,
-        option_id,
+        option_id or "cancelled",
     )
+    if option_id is None:
+        return {"outcome": {"outcome": "cancelled"}}
     return {"outcome": {"outcome": "selected", "optionId": option_id}}
 
 
@@ -445,13 +522,19 @@ class _TurnNormalizer:
         title = str(update.get("title") or "").strip()
         server, tool = _split_tool_name(title)
         status = str(update.get("status") or "in_progress").strip().lower()
+        started_status = (
+            "inProgress"
+            if status in _TERMINAL_TOOL_STATUSES
+            else _TOOL_STATUS_TO_WIRE.get(status, "inProgress")
+        )
         raw_input = update.get("rawInput", update.get("input", update.get("arguments")))
+        display_name = _display_tool_name(server, tool)
         item: dict[str, Any] = {
             "id": call_id,
             "type": "mcpToolCall",
             "server": server,
             "tool": tool,
-            "status": _TOOL_STATUS_TO_WIRE.get(status, "inProgress"),
+            "status": started_status,
             "arguments": raw_input if raw_input is not None else {},
         }
         self._tools[call_id] = {
@@ -466,7 +549,7 @@ class _TurnNormalizer:
                 item=dict(item),
                 item_id=call_id,
                 call_id=call_id,
-                name=_display_tool_name(server, tool),
+                name=display_name,
                 status=status,
                 input=raw_input,
                 started_at_ms=_now_ms(),
@@ -474,6 +557,19 @@ class _TurnNormalizer:
                 turn_id=self.turn_id,
                 native_kind="tool_call",
                 lifecycle_only=True,
+            )
+        )
+        events.append(
+            ChatBackendEvent(
+                type="tool_started",
+                call_id=call_id,
+                name=display_name,
+                status=started_status,
+                input=raw_input,
+                text=f"\x1b[90m• Running MCP\x1b[0m {display_name}\n",
+                thread_id=self.session_id,
+                turn_id=self.turn_id,
+                native_kind="tool_call",
             )
         )
         if status in _TERMINAL_TOOL_STATUSES:
@@ -556,6 +652,8 @@ class _TurnNormalizer:
         display_name = _display_tool_name(item["server"], item["tool"])
         if status in _TERMINAL_TOOL_STATUSES:
             state["closed"] = True
+            wire_status = _TOOL_STATUS_TO_WIRE.get(status, status)
+            output_value = raw_output if raw_output is not None else (preview_text or None)
             return [
                 ChatBackendEvent(
                     type="item_completed",
@@ -565,17 +663,32 @@ class _TurnNormalizer:
                     name=display_name,
                     status=status,
                     input=state["raw_input"],
-                    output=raw_output if raw_output is not None else (preview_text or None),
+                    output=output_value,
                     structured=structured,
                     error=item.get("error"),
                     text=preview_text or None,
                     thread_id=self.session_id,
                     turn_id=self.turn_id,
                     native_kind=native_kind,
-                )
+                ),
+                ChatBackendEvent(
+                    type="tool_updated",
+                    call_id=call_id,
+                    name=display_name,
+                    status=wire_status,
+                    input=state["raw_input"],
+                    output=output_value,
+                    structured=structured,
+                    error=item.get("error"),
+                    text=preview_text or f"\x1b[90m[{wire_status}]\x1b[0m {display_name}\n",
+                    thread_id=self.session_id,
+                    turn_id=self.turn_id,
+                    native_kind=native_kind,
+                ),
             ]
         if not state["started"]:
             state["started"] = True
+            started_status = _TOOL_STATUS_TO_WIRE.get(status, "inProgress")
             return [
                 ChatBackendEvent(
                     type="item_started",
@@ -590,7 +703,18 @@ class _TurnNormalizer:
                     turn_id=self.turn_id,
                     native_kind="tool_call_update",
                     lifecycle_only=True,
-                )
+                ),
+                ChatBackendEvent(
+                    type="tool_started",
+                    call_id=call_id,
+                    name=display_name,
+                    status=started_status,
+                    input=state["raw_input"],
+                    text=f"\x1b[90m• Running MCP\x1b[0m {display_name}\n",
+                    thread_id=self.session_id,
+                    turn_id=self.turn_id,
+                    native_kind="tool_call_update",
+                ),
             ]
         return []
 
@@ -628,15 +752,19 @@ class AgyAcpThread:
         proc = self._process
         if proc is None or proc.stdin is None or proc.stdin.is_closing():
             return False
-        raw = json.dumps(payload, ensure_ascii=False) + "\n"
-        proc.stdin.write(raw.encode("utf-8"))
+        try:
+            raw = json.dumps(payload, ensure_ascii=False) + "\n"
+            proc.stdin.write(raw.encode("utf-8"))
+        except (OSError, ConnectionError, ValueError):
+            return False
         return True
 
     async def _send_json(self, payload: dict[str, Any]) -> None:
         proc = self._process
         if proc is None or proc.stdin is None:
             raise RuntimeError("ACP subprocess stdin is unavailable")
-        self._write_json_nowait(payload)
+        if not self._write_json_nowait(payload):
+            raise RuntimeError("ACP subprocess stdin is unavailable")
         await proc.stdin.drain()
 
     async def _read_message(self) -> dict[str, Any] | None:
@@ -660,7 +788,13 @@ class AgyAcpThread:
         if method == "session/request_permission":
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             await self._send_json(
-                {"jsonrpc": "2.0", "id": req_id, "result": _permission_result(params)}
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": _permission_result(
+                        params, mcp_servers=self._client.mcp_servers
+                    ),
+                }
             )
             return
         await self._send_json(
@@ -733,7 +867,12 @@ class AgyAcpThread:
         """Request graceful ``session/cancel`` on this thread's running loop."""
         proc = self._process
         loop = self._loop
-        if proc is None or loop is None or proc.returncode is not None:
+        if (
+            proc is None
+            or loop is None
+            or loop.is_closed()
+            or proc.returncode is not None
+        ):
             return False
         self._cancelled = True
         try:
@@ -743,24 +882,34 @@ class AgyAcpThread:
         if running_loop is loop:
             self._schedule_cancel()
         else:
-            loop.call_soon_threadsafe(self._schedule_cancel)
+            try:
+                loop.call_soon_threadsafe(self._schedule_cancel)
+            except RuntimeError:
+                return False
         return True
 
     def _schedule_cancel(self) -> None:
         if self._cancel_task is not None and not self._cancel_task.done():
             return
-        if self._loop is None or self.id is None:
+        if self._loop is None or self._loop.is_closed():
             return
-        wrote = self._write_json_nowait(
-            {
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": {"sessionId": self.id},
-            }
-        )
+        proc = self._process
+        wrote = False
+        if self.id is not None:
+            wrote = self._write_json_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": {"sessionId": self.id},
+                }
+            )
         if not wrote:
+            if proc is not None and proc.returncode is None:
+                with suppress(RuntimeError):
+                    self._cancel_task = self._loop.create_task(self._stop_process())
             return
-        self._cancel_task = self._loop.create_task(self._drain_and_terminate())
+        with suppress(RuntimeError):
+            self._cancel_task = self._loop.create_task(self._drain_and_terminate())
 
     async def _drain_and_terminate(self) -> None:
         proc = self._process
@@ -869,8 +1018,44 @@ class AgyAcpThread:
 
             prompt_error: Any = None
             stop_reason: str | None = None
+            timed_out = False
+            idle_timeout = _resolve_timeout_seconds(
+                self._client.turn_idle_timeout_seconds,
+                _IDLE_TIMEOUT_ENV,
+                _TURN_IDLE_TIMEOUT_SECONDS,
+            )
+            max_timeout = _resolve_timeout_seconds(
+                self._client.turn_max_timeout_seconds,
+                _MAX_TIMEOUT_ENV,
+                _TURN_MAX_TIMEOUT_SECONDS,
+            )
+            turn_deadline = time.monotonic() + max_timeout
             while True:
-                msg = await self._read_message()
+                remaining_turn = turn_deadline - time.monotonic()
+                if remaining_turn <= 0:
+                    timed_out = True
+                    prompt_error = {
+                        "message": f"ACP turn exceeded max timeout ({max_timeout:g}s)"
+                    }
+                    await self._stop_process()
+                    break
+                wait_timeout = min(idle_timeout, remaining_turn)
+                try:
+                    msg = await asyncio.wait_for(
+                        self._read_message(), timeout=wait_timeout
+                    )
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    if remaining_turn <= idle_timeout:
+                        prompt_error = {
+                            "message": f"ACP turn exceeded max timeout ({max_timeout:g}s)"
+                        }
+                    else:
+                        prompt_error = {
+                            "message": f"ACP turn exceeded idle timeout ({idle_timeout:g}s)"
+                        }
+                    await self._stop_process()
+                    break
                 if msg is None:
                     if not self._cancelled:
                         prompt_error = {"message": "ACP process exited unexpectedly"}
@@ -901,6 +1086,8 @@ class AgyAcpThread:
 
             if stop_reason == "cancelled" or self._cancelled:
                 status, disposition = "cancelled", "interrupted"
+            elif timed_out:
+                status, disposition = "failed", "timeout"
             elif prompt_error is not None:
                 status, disposition = "failed", "failed"
             else:
@@ -960,6 +1147,8 @@ class AgyAcpClient:
         cli_args: Sequence[str] = ("acp", "--stdio"),
         developer_instructions: str = "",
         context_prefix: str = "",
+        turn_idle_timeout_seconds: float | None = None,
+        turn_max_timeout_seconds: float | None = None,
     ) -> None:
         self.cli_path = Path(cli_path)
         self.cwd = Path(cwd)
@@ -968,6 +1157,8 @@ class AgyAcpClient:
         self.cli_args = tuple(str(arg) for arg in cli_args)
         self.developer_instructions = str(developer_instructions or "")
         self.context_prefix = str(context_prefix or "")
+        self.turn_idle_timeout_seconds = turn_idle_timeout_seconds
+        self.turn_max_timeout_seconds = turn_max_timeout_seconds
 
     def thread_start(self) -> AgyAcpThread:
         return AgyAcpThread(self)
