@@ -16,6 +16,7 @@ import stat
 import sys
 import time
 import uuid
+from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -3154,6 +3155,13 @@ def _save_codex_session_state(
     )
 
 
+def _runtime_session_scope_key(scope_key: str, backend: str = "codex") -> str:
+    normalized = str(backend or "").strip() or "codex"
+    if normalized == "agy":
+        return f"agy:{scope_key}"
+    return scope_key
+
+
 def _get_codex_thread_id(
     username: str,
     project: str,
@@ -3161,16 +3169,21 @@ def _get_codex_thread_id(
     agent_profile: str = "main",
     canvas_id: str | None = None,
     project_state_dir: str | Path | None = None,
+    backend: str = "codex",
 ) -> str | None:
-    return session_registry.get_codex_thread_id(
-        _codex_session_state_path(
-            username, project, project_state_dir=project_state_dir
-        ),
+    scope_key = _runtime_session_scope_key(
         _codex_scope_key(
             project,
             agent_profile=agent_profile,
             canvas_id=canvas_id,
         ),
+        backend,
+    )
+    return session_registry.get_codex_thread_id(
+        _codex_session_state_path(
+            username, project, project_state_dir=project_state_dir
+        ),
+        scope_key,
     )
 
 
@@ -3182,20 +3195,25 @@ def _set_codex_thread_id(
     agent_profile: str = "main",
     canvas_id: str | None = None,
     project_state_dir: str | Path | None = None,
+    backend: str = "codex",
 ) -> None:
     if not str(thread_id or "").strip():
         return
     from novelvideo.utils.state_index_files import index_file_lock, write_json_atomic
 
-    session_registry.set_codex_thread_id(
-        _codex_session_state_path(
-            username, project, project_state_dir=project_state_dir
-        ),
+    scope_key = _runtime_session_scope_key(
         _codex_scope_key(
             project,
             agent_profile=agent_profile,
             canvas_id=canvas_id,
         ),
+        backend,
+    )
+    session_registry.set_codex_thread_id(
+        _codex_session_state_path(
+            username, project, project_state_dir=project_state_dir
+        ),
+        scope_key,
         thread_id,
         index_file_lock=index_file_lock,
         write_json_atomic=write_json_atomic,
@@ -3244,20 +3262,41 @@ async def clear_codex_scope_thread(
     agent_profile: str = "main",
     canvas_id: str | None = None,
     project_state_dir: str | Path | None = None,
+    backend: str | None = None,
 ) -> int:
     """Empty one scope's history while retaining its live thread binding."""
 
     from novelvideo.utils.state_index_files import index_file_lock, write_json_atomic
 
+    effective_backend = str(backend or "").strip() or "codex"
     scope_key = _codex_scope_key(
         project, agent_profile=agent_profile, canvas_id=canvas_id
     )
+    session_scope_key = _runtime_session_scope_key(scope_key, effective_backend)
     state_path = _codex_session_state_path(
         username, project, project_state_dir=project_state_dir
     )
-    thread_id = session_registry.get_codex_thread_id(state_path, scope_key)
+    thread_id = session_registry.get_codex_thread_id(state_path, session_scope_key)
     if thread_id is None:
         return 0
+    if effective_backend == "agy":
+        with index_file_lock(state_path):
+            latest = _load_codex_session_state(
+                username, project, project_state_dir=project_state_dir
+            )
+            if latest.get(session_scope_key) == thread_id:
+                latest.pop(session_scope_key, None)
+                _save_codex_session_state(
+                    username, project, latest, project_state_dir=project_state_dir
+                )
+        session_registry.clear_active_codex_turn_if_thread(
+            _active_codex_turns_path(username),
+            scope_key,
+            thread_id,
+            index_file_lock=index_file_lock,
+            write_json_atomic=write_json_atomic,
+        )
+        return 1
     result = await asyncio.to_thread(_clear_codex_thread_history, thread_id)
     HISTORY_CACHE.invalidate(thread_id)
     if result == "missing":
@@ -3265,8 +3304,8 @@ async def clear_codex_scope_thread(
             latest = _load_codex_session_state(
                 username, project, project_state_dir=project_state_dir
             )
-            if latest.get(scope_key) == thread_id:
-                latest.pop(scope_key, None)
+            if latest.get(session_scope_key) == thread_id:
+                latest.pop(session_scope_key, None)
                 _save_codex_session_state(
                     username, project, latest, project_state_dir=project_state_dir
                 )
@@ -4358,7 +4397,7 @@ def _build_agy_thread(
     client_user_message_id: str | None = None,
 ) -> AgentRuntimeThreadPort:
     agy_bin = _agy_bin_path()
-    if agy_bin is None:
+    if agy_bin is None or not agy_bin.is_file():
         raise RuntimeError(
             "DRAMACLAW_CHAT_BACKEND=agy requested but Antigravity CLI (agy) is unavailable."
         )
@@ -4432,6 +4471,7 @@ def _build_agy_thread(
         agent_profile=agent_profile,
         canvas_id=canvas_id,
         project_state_dir=project_state_dir,
+        backend="agy",
     )
     if exact_audio_action_plan:
         return client.thread_start()
@@ -4637,8 +4677,12 @@ async def stream_assistant_reply(
                 project,
                 prompt,
                 on_event,
-                on_thread_registered=lambda: _release_chat_run_lock(
-                    username, lock_project, run_lock_id
+                on_thread_registered=(
+                    None
+                    if backend == "agy"
+                    else lambda: _release_chat_run_lock(
+                        username, lock_project, run_lock_id
+                    )
                 ),
                 script_upload_guidance=_script_creation_guidance_applies(
                     prompt, tool_mode=tool_mode
@@ -6082,195 +6126,198 @@ async def _stream_assistant_reply_codex(
         stream_kwargs = {"image_paths": turn_images} if turn_images else {}
 
         try:
-            async for event in thread.stream(agent_prompt, **stream_kwargs):
-                logger.debug(
-                    "codex event user=%s project=%s profile=%s type=%s thread=%s turn=%s",
-                    username,
-                    project or "<home>",
-                    agent_profile,
-                    event.type,
-                    str(getattr(event, "thread_id", "") or "") or "-",
-                    str(getattr(event, "turn_id", "") or "") or "-",
-                )
-                if event.type == "turn_retrying":
-                    if exact_audio_action_target is None:
-                        for frame in live.discard():
-                            await on_event(frame)
-                        retry_id = f"retry:{event.turn_id}"
-                        await on_event({
-                            "type": "item", "message_id": live.message_id, "item_id": retry_id,
-                            "card": {
-                                "id": retry_id, "seq": int(time.time() * 1000),
-                                "type": "agent_thought",
-                                "event": {
-                                    "type": "agent.thought", "turn_id": business_turn_id,
-                                    "text": _CODEX_NO_OUTPUT_RETRY_TEXT,
-                                    "status": "completed", "truncated": False,
+            async with aclosing(thread.stream(agent_prompt, **stream_kwargs)) as stream_events:
+                async for event in stream_events:
+                    logger.debug(
+                        "codex event user=%s project=%s profile=%s type=%s thread=%s turn=%s",
+                        username,
+                        project or "<home>",
+                        agent_profile,
+                        event.type,
+                        str(getattr(event, "thread_id", "") or "") or "-",
+                        str(getattr(event, "turn_id", "") or "") or "-",
+                    )
+                    if event.type == "turn_retrying":
+                        if exact_audio_action_target is None:
+                            for frame in live.discard():
+                                await on_event(frame)
+                            retry_id = f"retry:{event.turn_id}"
+                            await on_event({
+                                "type": "item", "message_id": live.message_id, "item_id": retry_id,
+                                "card": {
+                                    "id": retry_id, "seq": int(time.time() * 1000),
+                                    "type": "agent_thought",
+                                    "event": {
+                                        "type": "agent.thought", "turn_id": business_turn_id,
+                                        "text": _CODEX_NO_OUTPUT_RETRY_TEXT,
+                                        "status": "completed", "truncated": False,
+                                    },
                                 },
-                            },
-                        })
-                    live = LiveTurnProjector(turn_id=business_turn_id)
-                    assistant_text = ""
-                    tool_text = ""
-                    turn_disposition = _DEFAULT_TURN_DISPOSITION
-                    continue
-                if event.type in {"item_started", "item_completed", "item_delta"}:
-                    frame = _codex_event_frame(event, live)
-                    if frame is not None and exact_audio_action_target is None:
-                        await on_event(frame)
-                    continue
-                if event.type == "egress_submitted":
-                    if turn_operation is not None:
-                        await turn_operation.submitted_to_agent()
-                    continue
-                if event.type == "egress_disposition":
-                    turn_disposition = str(event.disposition or _DEFAULT_TURN_DISPOSITION)
-                    continue
-                if event.type == "thread_started":
-                    codex_thread_id = str(event.thread_id or "").strip() or None
-                    codex_turn_id = str(event.turn_id or "").strip() or None
-                    if codex_turn_id:
-                        live.bind(codex_turn_id)
-                    if codex_thread_id and exact_audio_action_target is None:
-                        _set_codex_thread_id(
-                            username,
-                            project,
-                            codex_thread_id,
-                            agent_profile=agent_profile,
-                            canvas_id=canvas_id,
-                            project_state_dir=project_state_dir,
+                            })
+                        live = LiveTurnProjector(turn_id=business_turn_id)
+                        assistant_text = ""
+                        tool_text = ""
+                        turn_disposition = _DEFAULT_TURN_DISPOSITION
+                        continue
+                    if event.type in {"item_started", "item_completed", "item_delta"}:
+                        frame = _codex_event_frame(event, live)
+                        if frame is not None and exact_audio_action_target is None:
+                            await on_event(frame)
+                        continue
+                    if event.type == "egress_submitted":
+                        if turn_operation is not None:
+                            await turn_operation.submitted_to_agent()
+                        continue
+                    if event.type == "egress_disposition":
+                        turn_disposition = str(event.disposition or _DEFAULT_TURN_DISPOSITION)
+                        continue
+                    if event.type == "thread_started":
+                        codex_thread_id = str(event.thread_id or "").strip() or None
+                        codex_turn_id = str(event.turn_id or "").strip() or None
+                        if codex_turn_id:
+                            live.bind(codex_turn_id)
+                        if codex_thread_id and exact_audio_action_target is None:
+                            _set_codex_thread_id(
+                                username,
+                                project,
+                                codex_thread_id,
+                                agent_profile=agent_profile,
+                                canvas_id=canvas_id,
+                                project_state_dir=project_state_dir,
+                                backend=backend,
+                            )
+                        if codex_thread_id and codex_turn_id:
+                            entry = {
+                                "backend": backend,
+                                "thread_id": codex_thread_id, "turn_id": codex_turn_id,
+                                "business_turn_id": business_turn_id,
+                                "lock_key": _chat_run_lock_key(_chat_run_lock_project_for_turn(
+                                    project, tool_mode=tool_mode, store_scope=store_scope,
+                                )),
+                                "started_at": (
+                                    active_turn_value["started_at"]
+                                    if active_turn_value is not None else time.time()
+                                ),
+                                "token_file": str(token_file) if token_file else None,
+                                "store_scope": (
+                                    store_scope.to_dict() if store_scope is not None
+                                    else {"kind": "project", "id": project} if project
+                                    else {"kind": "home", "id": None}
+                                ),
+                                "store_state_dir": getattr(store_scope, "state_dir", None),
+                                "project_state_dir": (
+                                    str(project_state_dir) if project_state_dir is not None else None
+                                ),
+                                "agent_profile": agent_profile,
+                                "structured_canvas_reply": structured_canvas_reply,
+                            }
+                            _set_active_codex_turn(username, codex_scope_key, entry)
+                            active_turn_value = entry
+                            if on_thread_registered is not None:
+                                on_thread_registered()
+                        await on_event(
+                            _codex_event_frame(event, live)
                         )
-                    if codex_thread_id and codex_turn_id:
-                        entry = {
-                            "backend": backend,
-                            "thread_id": codex_thread_id, "turn_id": codex_turn_id,
-                            "business_turn_id": business_turn_id,
-                            "lock_key": _chat_run_lock_key(_chat_run_lock_project_for_turn(
-                                project, tool_mode=tool_mode, store_scope=store_scope,
-                            )),
-                            "started_at": (
-                                active_turn_value["started_at"]
-                                if active_turn_value is not None else time.time()
-                            ),
-                            "token_file": str(token_file) if token_file else None,
-                            "store_scope": (
-                                store_scope.to_dict() if store_scope is not None
-                                else {"kind": "project", "id": project} if project
-                                else {"kind": "home", "id": None}
-                            ),
-                            "store_state_dir": getattr(store_scope, "state_dir", None),
-                            "project_state_dir": (
-                                str(project_state_dir) if project_state_dir is not None else None
-                            ),
-                            "agent_profile": agent_profile,
-                            "structured_canvas_reply": structured_canvas_reply,
-                        }
-                        _set_active_codex_turn(username, codex_scope_key, entry)
-                        active_turn_value = entry
-                        if on_thread_registered is not None:
-                            on_thread_registered()
-                    await on_event(
-                        _codex_event_frame(event, live)
-                    )
-                    continue
-                if event.type == "turn_started":
-                    await on_event(
-                        _codex_event_frame(event, live)
-                    )
-                    continue
-                if event.type == "turn_completed":
-                    turn_disposition = str(
-                        event.disposition or event.status or turn_disposition
-                    )
-                    await on_event(
-                        _codex_event_frame(event, live)
-                    )
-                    continue
-                if event.type == "assistant_delta":
-                    assistant_text = _merge_stream_text(assistant_text, event.text)
-                    continue
-                if event.type == "thought_delta":
-                    continue
-                if event.type == "plan_update":
-                    await on_event(
-                        _codex_event_frame(event, live)
-                    )
-                    continue
-                if event.type == "usage_update":
-                    await on_event(_codex_event_frame(event, live))
-                    continue
-                if event.type in {"tool_started", "tool_updated"}:
-                    await _bind_server_observed_agent_product_execution(
-                        event,
-                        project_dir=project_dir,
-                        project_state_dir=project_state_dir,
-                        hosted_workflow_delivery=True,
-                    )
-                    if event.type == "tool_updated":
-                        turn_agent_product_operations.observe(event)
-                        if not event.error and str(event.status).lower() in {"completed", "success", "succeeded"}:
-                            has_tool_outcome |= _codex_freezone_write_receipt(
-                                event, expected_project=project, expected_canvas=canvas_id,
-                            ) is not None
-                            for value in (event.structured, event.output):
-                                for payload in _json_objects_from_codex_tool_value(value):
-                                    if payload.get("ok") is True and payload.get("status") in {
-                                        "confirmation_required", "workflow_draft_ready",
-                                        "clarification_required",
-                                    }:
-                                        has_tool_outcome = True
+                        continue
+                    if event.type == "turn_started":
+                        await on_event(
+                            _codex_event_frame(event, live)
+                        )
+                        continue
+                    if event.type == "turn_completed":
+                        turn_disposition = str(
+                            event.disposition or event.status or turn_disposition
+                        )
+                        await on_event(
+                            _codex_event_frame(event, live)
+                        )
+                        continue
+                    if event.type == "assistant_delta":
+                        assistant_text = _merge_stream_text(assistant_text, event.text)
+                        continue
+                    if event.type == "thought_delta":
+                        continue
+                    if event.type == "plan_update":
+                        await on_event(
+                            _codex_event_frame(event, live)
+                        )
+                        continue
+                    if event.type == "usage_update":
+                        await on_event(_codex_event_frame(event, live))
+                        continue
+                    if event.type in {"tool_started", "tool_updated"}:
+                        await _bind_server_observed_agent_product_execution(
+                            event,
+                            project_dir=project_dir,
+                            project_state_dir=project_state_dir,
+                            hosted_workflow_delivery=True,
+                        )
+                        if event.type == "tool_updated":
+                            turn_agent_product_operations.observe(event)
+                            if not event.error and str(event.status).lower() in {"completed", "success", "succeeded"}:
+                                has_tool_outcome |= _codex_freezone_write_receipt(
+                                    event, expected_project=project, expected_canvas=canvas_id,
+                                ) is not None
+                                for value in (event.structured, event.output):
+                                    for payload in _json_objects_from_codex_tool_value(value):
+                                        if payload.get("ok") is True and payload.get("status") in {
+                                            "confirmation_required", "workflow_draft_ready",
+                                            "clarification_required",
+                                        }:
+                                            has_tool_outcome = True
 
-                    if (
-                        _codex_freezone_is_write_event(event)
-                        and _codex_freezone_tool_name(event)
-                        == "dramaclaw_confirm_interactive_story_stages"
-                    ):
-                        stage_confirmation_attempted = True
-                        call_id = str(getattr(event, "call_id", "") or "")
                         if (
-                            event.type == "tool_updated"
-                            and call_id
-                            and _codex_story_preflight_rejection(event) is None
-                            and _codex_freezone_write_receipt(
-                                event, expected_project=project, expected_canvas=canvas_id
-                            ) is not None
+                            _codex_freezone_is_write_event(event)
+                            and _codex_freezone_tool_name(event)
+                            == "dramaclaw_confirm_interactive_story_stages"
                         ):
-                            stage_confirmation_succeeded = True
-                    event_tool_text = str(event.text or "")
-                    if event_tool_text:
-                        tool_text += event_tool_text
-                    await on_event(
-                        _codex_event_frame(event, live)
-                    )
-                    continue
-                if event.type == "tool_update":
-                    tool_text += str(event.text or "")
-                    continue
-                if event.type == "complete":
-                    if getattr(event, "disposition", None) == "timeout":
-                        timeout_notice = event.text
-                    codex_thread_id = str(event.thread_id or "").strip() or None
-                    if codex_thread_id and exact_audio_action_target is None:
-                        _set_codex_thread_id(
-                            username,
-                            project,
-                            codex_thread_id,
-                            agent_profile=agent_profile,
-                            canvas_id=canvas_id,
-                            project_state_dir=project_state_dir,
+                            stage_confirmation_attempted = True
+                            call_id = str(getattr(event, "call_id", "") or "")
+                            if (
+                                event.type == "tool_updated"
+                                and call_id
+                                and _codex_story_preflight_rejection(event) is None
+                                and _codex_freezone_write_receipt(
+                                    event, expected_project=project, expected_canvas=canvas_id
+                                ) is not None
+                            ):
+                                stage_confirmation_succeeded = True
+                        event_tool_text = str(event.text or "")
+                        if event_tool_text:
+                            tool_text += event_tool_text
+                        await on_event(
+                            _codex_event_frame(event, live)
                         )
-                    assistant_text = _completion_text_or_existing(
-                        event.text, assistant_text
-                    )
-                    if turn_disposition == _DEFAULT_TURN_DISPOSITION:
-                        turn_disposition = "completed"
-                    if not str(event.text or assistant_text or "").strip():
-                        logger.warning(
-                            "codex completed without assistant text user=%s project=%s profile=%s",
-                            username,
-                            project or "<home>",
-                            agent_profile,
+                        continue
+                    if event.type == "tool_update":
+                        tool_text += str(event.text or "")
+                        continue
+                    if event.type == "complete":
+                        if getattr(event, "disposition", None) == "timeout":
+                            timeout_notice = event.text
+                        codex_thread_id = str(event.thread_id or "").strip() or None
+                        if codex_thread_id and exact_audio_action_target is None:
+                            _set_codex_thread_id(
+                                username,
+                                project,
+                                codex_thread_id,
+                                agent_profile=agent_profile,
+                                canvas_id=canvas_id,
+                                project_state_dir=project_state_dir,
+                                backend=backend,
+                            )
+                        assistant_text = _completion_text_or_existing(
+                            event.text, assistant_text
                         )
+                        if turn_disposition == _DEFAULT_TURN_DISPOSITION:
+                            turn_disposition = "completed"
+                        if not str(event.text or assistant_text or "").strip():
+                            logger.warning(
+                                "codex completed without assistant text user=%s project=%s profile=%s",
+                                username,
+                                project or "<home>",
+                                agent_profile,
+                            )
         finally:
             if exact_audio_action_target is None:
                 for frame in live.finish():
@@ -6334,12 +6381,14 @@ async def _stream_assistant_reply_codex(
                     ).strip()
                     audio_notice = failure
     except stream_errors as exc:
-        detached = active_turn_value is not None and (
+        detached = backend == "codex" and active_turn_value is not None and (
             isinstance(exc, asyncio.CancelledError)
-            or (backend == "codex" and bool(remote_app_server_url()))
+            or bool(remote_app_server_url())
         )
         if detached:
             turn_disposition = "detached"
+        elif isinstance(exc, asyncio.CancelledError):
+            turn_disposition = "cancelled"
         raise
     finally:
         logger.info(

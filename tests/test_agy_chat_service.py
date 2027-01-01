@@ -547,3 +547,243 @@ async def test_interrupt_chat_turn_and_active_helpers_dispatch_agy(monkeypatch, 
     )
     assert await chat_service.interrupt_active_codex_turns("alice") is True
     assert interrupted == ["agy-sess-1", "agy-sess-2", "agy-sess-2"]
+
+
+@pytest.mark.asyncio
+async def test_agy_cancelled_turn_finalizes_state_cleans_token_and_closes_stream(
+    monkeypatch, tmp_path
+):
+    import asyncio
+
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    revoked = []
+    stream_started = asyncio.Event()
+    generator_closed = asyncio.Event()
+    captured = {}
+
+    class FakeAuthPort:
+        async def revoke_agent_session(self, token):
+            revoked.append(token)
+
+    class BlockingAgyThread:
+        async def stream(self, _prompt, **_kwargs):
+            try:
+                yield ChatBackendEvent(
+                    type="thread_started",
+                    thread_id="agy-sess-cancel",
+                    turn_id="agy-turn-cancel",
+                )
+                stream_started.set()
+                await asyncio.Event().wait()
+            finally:
+                generator_closed.set()
+
+    def fake_build_agy_thread(*_args, **kwargs):
+        captured["token_file"] = Path(kwargs["agent_token_file"])
+        return BlockingAgyThread()
+
+    async def fake_authorize(**_kwargs):
+        return None
+
+    async def fake_create_token(*_args, **_kwargs):
+        return "agy-cancel-secret-token"
+
+    monkeypatch.setattr(chat_service, "_build_agy_thread", fake_build_agy_thread)
+    monkeypatch.setattr(chat_service, "authorize_hermes_launch", fake_authorize)
+    monkeypatch.setattr(
+        chat_service, "_create_page_agent_session_token", fake_create_token
+    )
+    monkeypatch.setattr(chat_service, "get_auth_session_port", lambda: FakeAuthPort())
+    monkeypatch.setattr(hermes_sdk, "_issue_turn_capability", lambda **_kw: "cap-c")
+
+    async def on_event(_event):
+        return None
+
+    task = asyncio.create_task(
+        chat_service.stream_assistant_reply(
+            "alice",
+            "project-a",
+            "hello",
+            on_event,
+            project_state_dir=tmp_path / "state" / "alice" / "project-a",
+            turn_id="biz-cancel",
+            backend="agy",
+        )
+    )
+    await asyncio.wait_for(stream_started.wait(), timeout=5.0)
+    assert chat_service._load_active_codex_turns("alice") != {}
+    assert captured["token_file"].exists()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert generator_closed.is_set()
+    assert chat_service._load_active_codex_turns("alice") == {}
+    assert not captured["token_file"].exists()
+    assert revoked == ["agy-cancel-secret-token"]
+
+
+@pytest.mark.asyncio
+async def test_agy_turn_holds_run_lock_after_thread_started(monkeypatch, tmp_path):
+    import asyncio
+
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class FakeAuthPort:
+        async def revoke_agent_session(self, _token):
+            return None
+
+    class SlowAgyThread:
+        async def stream(self, _prompt, **_kwargs):
+            yield ChatBackendEvent(
+                type="thread_started",
+                thread_id="agy-sess-lock",
+                turn_id="agy-turn-lock",
+            )
+            started.set()
+            await release.wait()
+            yield ChatBackendEvent(
+                type="complete",
+                thread_id="agy-sess-lock",
+                turn_id="agy-turn-lock",
+                status="completed",
+                disposition="completed",
+                text="done",
+            )
+
+    async def fake_authorize(**_kwargs):
+        return None
+
+    async def fake_create_token(*_args, **_kwargs):
+        return "agy-lock-token"
+
+    monkeypatch.setattr(chat_service, "_build_agy_thread", lambda *_a, **_kw: SlowAgyThread())
+    monkeypatch.setattr(chat_service, "authorize_hermes_launch", fake_authorize)
+    monkeypatch.setattr(
+        chat_service, "_create_page_agent_session_token", fake_create_token
+    )
+    monkeypatch.setattr(chat_service, "get_auth_session_port", lambda: FakeAuthPort())
+    monkeypatch.setattr(hermes_sdk, "_issue_turn_capability", lambda **_kw: "cap-l")
+
+    async def on_event(_event):
+        return None
+
+    first = asyncio.create_task(
+        chat_service.stream_assistant_reply(
+            "alice",
+            "project-a",
+            "first",
+            on_event,
+            project_state_dir=tmp_path / "state" / "alice" / "project-a",
+            turn_id="biz-1",
+            backend="agy",
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+
+        # A second concurrent turn on the same scope must still be blocked after thread_started.
+        with pytest.raises(chat_service.ChatTurnBusyError):
+            await asyncio.wait_for(
+                chat_service.stream_assistant_reply(
+                    "alice",
+                    "project-a",
+                    "second",
+                    on_event,
+                    project_state_dir=tmp_path / "state" / "alice" / "project-a",
+                    turn_id="biz-2",
+                    backend="agy",
+                ),
+                timeout=1.0,
+            )
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+def test_build_agy_thread_fails_closed_for_nonexistent_explicit_path(monkeypatch, tmp_path):
+    missing = tmp_path / "does-not-exist-agy.exe"
+    monkeypatch.setenv("AGY_BIN", str(missing))
+    with pytest.raises(RuntimeError, match="DRAMACLAW_CHAT_BACKEND=agy requested"):
+        chat_service._build_agy_thread("alice", "project-a", "tok")
+
+
+@pytest.mark.asyncio
+async def test_codex_and_agy_sessions_use_isolated_keys(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+    state_dir = tmp_path / "state" / "alice" / "project-a"
+
+    chat_service._set_codex_thread_id(
+        "alice", "project-a", "codex-tid-1", project_state_dir=state_dir
+    )
+    chat_service._set_codex_thread_id(
+        "alice",
+        "project-a",
+        "agy-tid-1",
+        project_state_dir=state_dir,
+        backend="agy",
+    )
+
+    assert (
+        chat_service._get_codex_thread_id(
+            "alice", "project-a", project_state_dir=state_dir
+        )
+        == "codex-tid-1"
+    )
+    assert (
+        chat_service._get_codex_thread_id(
+            "alice", "project-a", project_state_dir=state_dir, backend="agy"
+        )
+        == "agy-tid-1"
+    )
+
+    raw_scope = chat_service._codex_scope_key("project-a")
+    sessions = chat_service._load_codex_session_state(
+        "alice", "project-a", project_state_dir=state_dir
+    )
+    assert sessions[raw_scope] == "codex-tid-1"
+    assert sessions[f"agy:{raw_scope}"] == "agy-tid-1"
+
+    # Clearing agy must not call Codex history RPC or remove the Codex thread ID.
+    monkeypatch.setattr(
+        chat_service,
+        "_clear_codex_thread_history",
+        lambda *_a: pytest.fail("codex clear history must not run for agy"),
+    )
+    chat_service._set_active_codex_turn(
+        "alice",
+        raw_scope,
+        {
+            "backend": "agy",
+            "thread_id": "agy-tid-1",
+            "turn_id": "agy-turn-1",
+            "business_turn_id": "biz-1",
+            "lock_key": chat_service._chat_run_lock_key("project-a"),
+            "started_at": 1.0,
+        },
+    )
+    cleared = await chat_service.clear_codex_scope_thread(
+        "alice", "project-a", project_state_dir=state_dir, backend="agy"
+    )
+    assert cleared == 1
+    assert (
+        chat_service._get_codex_thread_id(
+            "alice", "project-a", project_state_dir=state_dir
+        )
+        == "codex-tid-1"
+    )
+    assert (
+        chat_service._get_codex_thread_id(
+            "alice", "project-a", project_state_dir=state_dir, backend="agy"
+        )
+        is None
+    )
+    assert chat_service._load_active_codex_turns("alice") == {}
