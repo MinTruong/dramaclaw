@@ -965,3 +965,79 @@ async def test_cancel_chat_turn_routes_agy_without_hermes_fallback(monkeypatch):
     assert interrupt_calls == [
         ("alice", chat_service._codex_scope_key(""), "biz-agy-1")
     ]
+
+
+@pytest.mark.asyncio
+async def test_agy_turn_forwards_referenced_images_without_codex_image_flag(
+    monkeypatch, tmp_path
+):
+    from PIL import Image
+    from novelvideo.chat.turn_images import CODEX_IMAGE_INPUT_ENV, TURN_IMAGE_DIRNAME
+
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.delenv(CODEX_IMAGE_INPUT_ENV, raising=False)
+
+    project_dir = tmp_path / "project"
+    uploads = project_dir / "freezone" / "_uploads"
+    uploads.mkdir(parents=True)
+    source = uploads / "ref.png"
+    Image.new("RGB", (64, 32), (10, 20, 30)).save(source, format="PNG")
+
+    stream_calls = []
+
+    class FakeAgyThread:
+        async def stream(self, _prompt, **kwargs):
+            stream_calls.append(kwargs)
+            yield ChatBackendEvent(
+                type="thread_started", thread_id="agy-img-1", turn_id="t1"
+            )
+            yield ChatBackendEvent(
+                type="complete",
+                thread_id="agy-img-1",
+                turn_id="t1",
+                status="completed",
+                disposition="completed",
+                text="ok",
+            )
+
+    class FakeAuthPort:
+        async def revoke_agent_session(self, _token):
+            return None
+
+    async def fake_authorize(**_kwargs):
+        return None
+
+    async def fake_create_token(*_args, **_kwargs):
+        return "agy-img-token"
+
+    monkeypatch.setattr(chat_service, "_build_agy_thread", lambda *_a, **_kw: FakeAgyThread())
+    monkeypatch.setattr(chat_service, "authorize_hermes_launch", fake_authorize)
+    monkeypatch.setattr(
+        chat_service, "_create_page_agent_session_token", fake_create_token
+    )
+    monkeypatch.setattr(chat_service, "get_auth_session_port", lambda: FakeAuthPort())
+    monkeypatch.setattr(hermes_sdk, "_issue_turn_capability", lambda **_kw: None)
+
+    async def collect(_event):
+        return None
+
+    await chat_service.stream_assistant_reply(
+        "alice",
+        "project-a",
+        "look at this",
+        collect,
+        project_dir=project_dir,
+        project_state_dir=tmp_path / "state" / "alice" / "project-a",
+        turn_id="biz-img-1",
+        backend="agy",
+        image_paths=[source],
+    )
+
+    assert len(stream_calls) == 1
+    assert "image_paths" in stream_calls[0]
+    forwarded = stream_calls[0]["image_paths"]
+    assert len(forwarded) == 1
+    assert forwarded[0].parent == project_dir / TURN_IMAGE_DIRNAME
+    assert forwarded[0].is_file()
+

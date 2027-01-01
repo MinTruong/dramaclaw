@@ -549,3 +549,155 @@ for raw in sys.stdin:
     assert cards["tc-done"]["event"]["raw"]["status"] == "completed"
     assert cards["tc-fail"]["event"]["raw"]["status"] == "failed"
     assert cards["tc-fail"]["event"]["raw"]["error"] == "boom"
+
+
+@pytest.mark.asyncio
+async def test_agy_acp_stream_encodes_supported_image_attachments_in_prompt(tmp_path):
+    import base64
+
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+    jpg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    webp_bytes = b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0e\x00\x00\x00/\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    gif_bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"
+
+    png_path = tmp_path / "shot.png"
+    jpg_path = tmp_path / "photo.jpg"
+    webp_path = tmp_path / "frame.webp"
+    gif_path = tmp_path / "loop.gif"
+    mislabeled_path = tmp_path / "actually_jpeg.png"
+    extensionless_path = tmp_path / "blob_no_ext"
+
+    png_path.write_bytes(png_bytes)
+    jpg_path.write_bytes(jpg_bytes)
+    webp_path.write_bytes(webp_bytes)
+    gif_path.write_bytes(gif_bytes)
+    mislabeled_path.write_bytes(jpg_bytes)
+    extensionless_path.write_bytes(png_bytes)
+
+    captured_prompt = tmp_path / "captured_prompt.json"
+    script = tmp_path / "fake_agy_images.py"
+    script.write_text(
+        f"""
+import json, sys
+from pathlib import Path
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "img-sess"}}}}), flush=True)
+    elif method == "session/prompt":
+        Path({str(captured_prompt)!r}).write_text(json.dumps(msg["params"]["prompt"]), encoding="utf-8")
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    client = AgyAcpClient(
+        cli_path=Path(sys.executable),
+        cli_args=(str(script),),
+        cwd=tmp_path,
+        env={},
+        mcp_servers={},
+        context_prefix="[ctx]",
+    )
+    thread = client.thread_start()
+    events = [
+        ev
+        async for ev in thread.stream(
+            "inspect these",
+            image_paths=[
+                png_path,
+                jpg_path,
+                webp_path,
+                gif_path,
+                mislabeled_path,
+                extensionless_path,
+            ],
+        )
+    ]
+    assert any(ev.type == "turn_completed" and ev.status == "completed" for ev in events)
+
+    import json
+
+    blocks = json.loads(captured_prompt.read_text(encoding="utf-8"))
+    assert blocks[0] == {"type": "text", "text": "[ctx]\n\ninspect these"}
+    expected = [
+        ("image/png", png_bytes),
+        ("image/jpeg", jpg_bytes),
+        ("image/webp", webp_bytes),
+        ("image/gif", gif_bytes),
+        ("image/jpeg", jpg_bytes),
+        ("image/png", png_bytes),
+    ]
+    assert len(blocks) == 1 + len(expected)
+    for block, (mime, raw) in zip(blocks[1:], expected):
+        assert block == {
+            "type": "image",
+            "mimeType": mime,
+            "data": base64.b64encode(raw).decode("ascii"),
+        }
+
+
+@pytest.mark.asyncio
+async def test_agy_acp_stream_rejects_invalid_and_oversized_image_attachments(
+    tmp_path, monkeypatch
+):
+    script = tmp_path / "fake_agy_unused.py"
+    script.write_text("raise AssertionError('should not spawn')", encoding="utf-8")
+    client = AgyAcpClient(
+        cli_path=Path(sys.executable),
+        cli_args=(str(script),),
+        cwd=tmp_path,
+        env={},
+        mcp_servers={},
+    )
+
+    missing = tmp_path / "secret-dir" / "missing.png"
+    with pytest.raises(ValueError) as exc_info:
+        async for _ in client.thread_start().stream("hi", image_paths=[missing]):
+            pass
+    assert str(tmp_path) not in str(exc_info.value)
+
+    subdir = tmp_path / "not_a_file.png"
+    subdir.mkdir()
+    with pytest.raises(ValueError):
+        async for _ in client.thread_start().stream("hi", image_paths=[subdir]):
+            pass
+
+    empty_file = tmp_path / "empty.png"
+    empty_file.write_bytes(b"")
+    with pytest.raises(ValueError):
+        async for _ in client.thread_start().stream("hi", image_paths=[empty_file]):
+            pass
+
+    txt_file = tmp_path / "notes.txt"
+    txt_file.write_bytes(b"hello world")
+    with pytest.raises(ValueError):
+        async for _ in client.thread_start().stream("hi", image_paths=[txt_file]):
+            pass
+
+    bin_with_png_header = tmp_path / "payload.bin"
+    bin_with_png_header.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    with pytest.raises(ValueError):
+        async for _ in client.thread_start().stream(
+            "hi", image_paths=[bin_with_png_header]
+        ):
+            pass
+
+    fake_png = tmp_path / "spoofed.png"
+    fake_png.write_bytes(b"plain text disguised as png")
+    with pytest.raises(ValueError):
+        async for _ in client.thread_start().stream("hi", image_paths=[fake_png]):
+            pass
+
+    monkeypatch.setattr(agy_acp_sdk, "MAX_IMAGE_ATTACHMENT_BYTES", 32)
+    oversized = tmp_path / "big.png"
+    oversized.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    with pytest.raises(ValueError, match="size|limit|large|bytes"):
+        async for _ in client.thread_start().stream("hi", image_paths=[oversized]):
+            pass
+

@@ -6116,11 +6116,18 @@ async def _stream_assistant_reply_codex(
             exact_audio_action_plan=exact_audio_action_target is not None,
             **context_kwargs,
         )
-        turn_images = (
-            await turn_image_files(image_paths, Path(project_dir))
-            if image_paths and project_dir is not None and codex_image_input_enabled()
-            else []
-        )
+        if backend == "agy":
+            turn_images = (
+                await turn_image_files(image_paths, Path(project_dir))
+                if image_paths and project_dir is not None
+                else list(image_paths)
+            )
+        else:
+            turn_images = (
+                await turn_image_files(image_paths, Path(project_dir))
+                if image_paths and project_dir is not None and codex_image_input_enabled()
+                else []
+            )
         # Only pass the keyword when there is something to send: development
         # adapters implement the plain ``stream(prompt)`` port.
         stream_kwargs = {"image_paths": turn_images} if turn_images else {}

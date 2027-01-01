@@ -11,7 +11,6 @@ import asyncio
 import base64
 import json
 import logging
-import mimetypes
 import re
 import threading
 import time
@@ -26,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 ACP_PROTOCOL_VERSION = 1
 ACP_STDIO_LINE_LIMIT_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024
+_SUPPORTED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _INITIALIZE_TIMEOUT_SECONDS = 30.0
 _SESSION_SETUP_TIMEOUT_SECONDS = 30.0
 _CANCEL_TERMINATE_TIMEOUT_SECONDS = 5.0
@@ -215,6 +216,59 @@ def _extract_text_content(value: Any) -> str:
     return ""
 
 
+def _sniff_image_mime(raw: bytes) -> str | None:
+    """Detect supported image MIME types from magic bytes."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw[:6] in {b"GIF87a", b"GIF89a"}:
+        return "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _encode_image_attachment_block(raw_path: Path | str) -> dict[str, Any]:
+    """Validate and base64-encode a local image file as an ACP image block."""
+    path = Path(raw_path)
+    label = path.name or "<image>"
+    suffix = path.suffix.lower()
+    if suffix and suffix not in _SUPPORTED_IMAGE_SUFFIXES:
+        raise ValueError(f"Unsupported image attachment type: {label}")
+    try:
+        st = path.stat()
+    except OSError as exc:
+        raise ValueError(f"Missing or unreadable image attachment: {label}") from exc
+    if not path.is_file():
+        raise ValueError(f"Missing or unreadable image attachment: {label}")
+    if st.st_size <= 0:
+        raise ValueError(f"Empty image attachment: {label}")
+    if st.st_size > MAX_IMAGE_ATTACHMENT_BYTES:
+        raise ValueError(
+            f"Image attachment exceeds {MAX_IMAGE_ATTACHMENT_BYTES} byte limit: {label}"
+        )
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_IMAGE_ATTACHMENT_BYTES + 1)
+    except OSError as exc:
+        raise ValueError(f"Missing or unreadable image attachment: {label}") from exc
+    if not raw:
+        raise ValueError(f"Empty image attachment: {label}")
+    if len(raw) > MAX_IMAGE_ATTACHMENT_BYTES:
+        raise ValueError(
+            f"Image attachment exceeds {MAX_IMAGE_ATTACHMENT_BYTES} byte limit: {label}"
+        )
+    mime_type = _sniff_image_mime(raw)
+    if mime_type is None:
+        raise ValueError(f"Unsupported or invalid image attachment: {label}")
+    return {
+        "type": "image",
+        "mimeType": mime_type,
+        "data": base64.b64encode(raw).decode("ascii"),
+    }
+
+
 def _build_prompt_blocks(
     prompt: str,
     context_prefix: str,
@@ -226,15 +280,7 @@ def _build_prompt_blocks(
         text = context_prefix or prompt
     blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
     for path in image_paths:
-        data = base64.b64encode(path.read_bytes()).decode("ascii")
-        mime_type, _ = mimetypes.guess_type(path.name)
-        blocks.append(
-            {
-                "type": "image",
-                "data": data,
-                "mimeType": mime_type or "image/png",
-            }
-        )
+        blocks.append(_encode_image_attachment_block(path))
     return blocks
 
 
@@ -762,6 +808,9 @@ class AgyAcpThread:
         image_paths: Sequence[Path] = (),
     ) -> AsyncIterator[ChatBackendEvent]:
         """Launch ``agy acp --stdio`` for one turn and yield normalized events."""
+        prompt_blocks = _build_prompt_blocks(
+            prompt, self._client.context_prefix, image_paths
+        )
         self._loop = asyncio.get_running_loop()
         self._cancelled = False
         self._turn_done_event = asyncio.Event()
@@ -809,9 +858,6 @@ class AgyAcpThread:
             )
 
             prompt_id = self._alloc_id()
-            prompt_blocks = _build_prompt_blocks(
-                prompt, self._client.context_prefix, image_paths
-            )
             await self._send_json(
                 {
                     "jsonrpc": "2.0",
