@@ -3748,6 +3748,7 @@ def _build_codex_env(
     turn_id: str | None = None,
     project_state_dir: str | Path | None = None,
     agent_token_file: str | Path | None = None,
+    require_gateway_credentials: bool = True,
 ) -> dict[str, str]:
     from novelvideo import config
 
@@ -3836,7 +3837,13 @@ def _build_codex_env(
     # Validate the request egress boundary before looking up a usable model
     # credential. An organization denial must remain fail-closed even when the
     # local platform key is absent or still being configured.
-    _api_key, base_url = _codex_turn_gateway_credentials(authorization)
+    if require_gateway_credentials:
+        _api_key, base_url = _codex_turn_gateway_credentials(authorization)
+    else:
+        from novelvideo.chat.hermes_workspace import effective_gateway_credentials
+
+        _api_key, raw_base_url = effective_gateway_credentials()
+        base_url = str(raw_base_url or "").strip().rstrip("/")
     # The App Server is shared across projects and organizations. No usable
     # model credential may survive into its process environment; authentication
     # is supplied in the thread configuration for one turn only.
@@ -3854,7 +3861,10 @@ def _build_codex_env(
         "VOLCENGINE_API_KEY",
     ):
         child_env.pop(name, None)
-    child_env[_CODEX_GATEWAY_BASE_URL_ENV] = base_url
+    if base_url:
+        child_env[_CODEX_GATEWAY_BASE_URL_ENV] = base_url
+    else:
+        child_env.pop(_CODEX_GATEWAY_BASE_URL_ENV, None)
     return child_env
 
 
@@ -4371,6 +4381,7 @@ def _build_agy_thread(
         turn_id=turn_id,
         project_state_dir=project_state_dir,
         agent_token_file=agent_token_file,
+        require_gateway_credentials=False,
     )
     if (
         tool_mode == "freezone_canvas"

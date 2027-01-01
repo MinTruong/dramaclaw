@@ -216,6 +216,123 @@ def test_build_agy_thread_fails_closed_when_binary_missing(monkeypatch):
         chat_service._build_agy_thread("alice", "project-a", "tok")
 
 
+def test_build_agy_thread_allows_missing_gateway_credentials_while_codex_fails_closed(
+    monkeypatch, tmp_path
+):
+    from novelvideo.chat import hermes_workspace
+    from novelvideo.task_backend import subprocesses
+
+    monkeypatch.setenv("NOVELVIDEO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("NOVELVIDEO_OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
+    monkeypatch.setenv("NEWAPI_API_KEY", "sk-newapi-secret")
+    monkeypatch.setenv("MODEL_API_KEY", "sk-model-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic-secret")
+    monkeypatch.setenv("DRAMACLAW_AGENT_TOKEN", "raw-agent-secret")
+    monkeypatch.setenv("SUPERTALE_AGENT_TOKEN", "raw-supertale-secret")
+    monkeypatch.setenv("DRAMACLAW_CODEX_GATEWAY_BASE_URL", "https://stale.example/v1")
+
+    agy_bin = tmp_path / "agy.exe"
+    agy_bin.write_text("", encoding="utf-8")
+    codex_bin = tmp_path / "codex.exe"
+    codex_bin.write_text("", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    codex_home = tmp_path / "codex-home"
+    token_file = tmp_path / "turn-token"
+    token_file.write_text("per-turn-agent-token", encoding="utf-8")
+
+    monkeypatch.setattr(chat_service, "_agy_bin_path", lambda: agy_bin)
+    monkeypatch.setattr(chat_service, "_codex_bin_path", lambda: codex_bin)
+    monkeypatch.setattr(
+        chat_service,
+        "ensure_user_codex_workspace",
+        lambda *_a, **_kw: (workspace, codex_home),
+    )
+
+    gateway_creds = {"value": ("", "")}
+    monkeypatch.setattr(
+        hermes_workspace,
+        "effective_gateway_credentials",
+        lambda: gateway_creds["value"],
+    )
+
+    egress_calls = []
+    real_build_model_child_env = subprocesses.build_model_child_env
+
+    def spy_build_model_child_env(source, **kwargs):
+        egress_calls.append(kwargs)
+        return real_build_model_child_env(source, **kwargs)
+
+    monkeypatch.setattr(subprocesses, "build_model_child_env", spy_build_model_child_env)
+
+    captured = {}
+
+    class FakeAgyClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def thread_start(self):
+            return SimpleNamespace(kind="started")
+
+        def thread_resume(self, session_id):
+            return SimpleNamespace(kind="resumed", session_id=session_id)
+
+    monkeypatch.setattr(chat_service, "AgyAcpClient", FakeAgyClient)
+
+    thread = chat_service._build_agy_thread(
+        "alice",
+        "project-a",
+        "per-turn-agent-token",
+        agent_token_file=token_file,
+        project_state_dir=tmp_path / "state" / "alice" / "project-a",
+    )
+    assert thread.kind == "started"
+    assert len(egress_calls) == 1
+
+    env = captured["env"]
+    for secret_var in (
+        "OPENAI_API_KEY",
+        "NEWAPI_API_KEY",
+        "MODEL_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "DRAMACLAW_AGENT_TOKEN",
+        "SUPERTALE_AGENT_TOKEN",
+        "DRAMACLAW_CODEX_GATEWAY_BASE_URL",
+    ):
+        assert secret_var not in env
+    assert env["DRAMACLAW_AGENT_TOKEN_FILE"] == str(token_file)
+    assert not (
+        tmp_path / "state" / "alice" / "project-a" / "agents" / "codex" / "sessions.json"
+    ).exists()
+
+    # When a non-empty gateway base URL is configured, agy env carries the URL only.
+    gateway_creds["value"] = ("", "https://gw.example/v1/")
+    chat_service._build_agy_thread(
+        "alice",
+        "project-a",
+        "per-turn-agent-token",
+        agent_token_file=token_file,
+        project_state_dir=tmp_path / "state" / "alice" / "project-a",
+    )
+    assert len(egress_calls) == 2
+    assert captured["env"]["DRAMACLAW_CODEX_GATEWAY_BASE_URL"] == "https://gw.example/v1"
+    assert "OPENAI_API_KEY" not in captured["env"]
+
+    # Codex must continue failing closed when gateway credentials are missing.
+    gateway_creds["value"] = ("", "")
+    with pytest.raises(
+        RuntimeError, match="Codex requires a configured DramaClaw model gateway URL"
+    ):
+        chat_service._build_codex_thread(
+            "alice",
+            "project-a",
+            "per-turn-agent-token",
+            agent_token_file=token_file,
+            project_state_dir=tmp_path / "state" / "alice" / "project-a",
+        )
+    assert len(egress_calls) == 3
+
+
 @pytest.mark.asyncio
 async def test_stream_assistant_reply_routes_agy_through_shared_projector_without_codex(
     monkeypatch, tmp_path
