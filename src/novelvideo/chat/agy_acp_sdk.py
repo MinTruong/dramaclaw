@@ -12,6 +12,7 @@ import base64
 import json
 import logging
 import mimetypes
+import re
 import threading
 import time
 import uuid
@@ -31,8 +32,12 @@ _CANCEL_TERMINATE_TIMEOUT_SECONDS = 5.0
 _ALLOWED_MCP_SERVERS = frozenset(
     {"dramaclaw", "dramaclaw_workflows", "dramaclaw_interactive_story"}
 )
-_DENIED_TOOL_KINDS = frozenset({"execute", "edit", "delete"})
-_SERVER_SEPARATORS = (".", "/", ":", "__")
+_DENIED_TOOL_KINDS = frozenset(
+    {"execute", "edit", "delete", "move", "fetch", "switch_mode"}
+)
+_SERVER_SEPARATORS = (".", ":", "__")
+_MCP_TOOL_IDENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SERVER_FIELD_KEYS = ("server", "serverName", "mcpServer")
 _TOOL_STATUS_TO_WIRE = {
     "pending": "inProgress",
     "in_progress": "inProgress",
@@ -95,21 +100,30 @@ def _format_acp_mcp_servers(
     return formatted
 
 
-def _split_tool_name(title: str) -> tuple[str, str]:
-    """Extract ``(server, tool)`` when ``title`` carries an MCP server prefix."""
+def _split_tool_name_with_sep(
+    title: str, *, allow_slash: bool = False
+) -> tuple[str, str, str]:
+    """Extract ``(server, tool, separator)`` when ``title`` carries an MCP prefix."""
     text = title.strip()
     if text.startswith("mcp__"):
         rest = text[5:]
         if "__" in rest:
             server, tool = rest.split("__", 1)
-            return server.strip(), tool.strip()
-        return "", text
-    for sep in _SERVER_SEPARATORS:
+            return server.strip(), tool.strip(), "__"
+        return "", text, ""
+    separators = (*_SERVER_SEPARATORS, "/") if allow_slash else _SERVER_SEPARATORS
+    for sep in separators:
         if sep in text:
             server, tool = text.split(sep, 1)
             if server.strip() and tool.strip():
-                return server.strip(), tool.strip()
-    return "", text
+                return server.strip(), tool.strip(), sep
+    return "", text, ""
+
+
+def _split_tool_name(title: str) -> tuple[str, str]:
+    """Extract ``(server, tool)`` when ``title`` carries an MCP server prefix."""
+    server, tool, _sep = _split_tool_name_with_sep(title, allow_slash=True)
+    return server, tool
 
 
 def _is_allowed_mcp_tool(tool_call: dict[str, Any]) -> bool:
@@ -117,19 +131,41 @@ def _is_allowed_mcp_tool(tool_call: dict[str, Any]) -> bool:
     kind = str(tool_call.get("kind") or "").strip().lower()
     if kind in _DENIED_TOOL_KINDS:
         return False
-    for key in ("server", "serverName", "mcpServer"):
-        value = tool_call.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip() in _ALLOWED_MCP_SERVERS
+
+    explicit_servers: list[str] = []
+    for key in _SERVER_FIELD_KEYS:
+        if key not in tool_call or tool_call[key] is None:
+            continue
+        value = tool_call[key]
+        if not isinstance(value, str):
+            return False
+        cleaned = value.strip()
+        if cleaned:
+            explicit_servers.append(cleaned)
+
     title = str(tool_call.get("title") or "").strip()
-    server, tool = _split_tool_name(title)
-    return server in _ALLOWED_MCP_SERVERS and bool(tool)
+    if explicit_servers:
+        if len(set(explicit_servers)) != 1:
+            return False
+        explicit_server = explicit_servers[0]
+        if explicit_server not in _ALLOWED_MCP_SERVERS or not title:
+            return False
+        server, tool, _sep = _split_tool_name_with_sep(title, allow_slash=True)
+        if server:
+            return server == explicit_server and bool(_MCP_TOOL_IDENT_RE.fullmatch(tool))
+        return bool(_MCP_TOOL_IDENT_RE.fullmatch(title))
+
+    server, tool, sep = _split_tool_name_with_sep(title, allow_slash=False)
+    if server not in _ALLOWED_MCP_SERVERS or not _MCP_TOOL_IDENT_RE.fullmatch(tool):
+        return False
+    if sep in {".", ":"} and "_" not in tool:
+        return False
+    return True
 
 
 def _choose_permission_option(options: Any, *, allow: bool) -> str:
-    """Select the closest ACP permission ``optionId`` for allow/reject policy."""
+    """Select an ACP permission ``optionId`` without escalating to ``allow_always``."""
     target = "allow_once" if allow else "reject_once"
-    prefix = "allow" if allow else "reject"
     if isinstance(options, list):
         for opt in options:
             if isinstance(opt, dict) and str(opt.get("kind") or "").strip() == target:
@@ -137,12 +173,16 @@ def _choose_permission_option(options: Any, *, allow: bool) -> str:
         for opt in options:
             if isinstance(opt, dict) and str(opt.get("optionId") or "").strip() == target:
                 return target
+        if allow:
+            # Deny closed when allow_once is absent rather than picking allow_always.
+            return _choose_permission_option(options, allow=False)
         for opt in options:
             if (
                 isinstance(opt, dict)
-                and str(opt.get("kind") or "").strip().startswith(prefix)
+                and str(opt.get("kind") or "").strip().startswith("reject")
             ):
-                return str(opt.get("optionId") or target)
+                return str(opt.get("optionId") or "reject_once")
+        return "reject_once"
     return target
 
 
@@ -390,9 +430,18 @@ class _TurnNormalizer:
                 lifecycle_only=True,
             )
         )
+        if status in _TERMINAL_TOOL_STATUSES:
+            events.extend(
+                self._handle_tool_call_update(
+                    {**update, "toolCallId": call_id, "status": status},
+                    native_kind="tool_call",
+                )
+            )
         return events
 
-    def _handle_tool_call_update(self, update: dict[str, Any]) -> list[ChatBackendEvent]:
+    def _handle_tool_call_update(
+        self, update: dict[str, Any], *, native_kind: str = "tool_call_update"
+    ) -> list[ChatBackendEvent]:
         call_id = str(
             update.get("toolCallId")
             or update.get("tool_call_id")
@@ -476,7 +525,7 @@ class _TurnNormalizer:
                     text=preview_text or None,
                     thread_id=self.session_id,
                     turn_id=self.turn_id,
-                    native_kind="tool_call_update",
+                    native_kind=native_kind,
                 )
             ]
         if not state["started"]:
